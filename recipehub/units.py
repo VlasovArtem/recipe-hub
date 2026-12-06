@@ -1,7 +1,7 @@
 """Metric rules, done in code so they hold no matter what the model says.
 
 * Liquids always in ml.
-* Solids always in g (never spoons, whatever the amount).
+* Solids in g, except generated amounts below 1 tbsp.
 * Whole items in pcs.
 Exact conversions (cups, spoons, oz, lb) are computed here from the source
 amount; the model's guess is used only for things like "1 cup chopped nuts"
@@ -10,6 +10,7 @@ where a weight needs food knowledge.
 from __future__ import annotations
 
 import math
+from decimal import Decimal
 
 from .schema import Ing, RawIngredient
 
@@ -92,15 +93,17 @@ def round_count(x: float | None) -> float | None:
     return max(math.floor(x * 4 + 0.5) / 4, 0.25)
 
 
-def fmt(x: float | None) -> str:
+def fmt(x: float | None, *, unit: str = "") -> str:
     if x is None:
         return ""
+    if unit == "tbsp":
+        return format(Decimal(str(x)).normalize(), "f")
     if abs(x - round(x)) < 1e-9:
         return str(int(round(x)))
     return f"{x:.2f}".rstrip("0").rstrip(".")
 
 
-def finalize(r: RawIngredient) -> Ing:
+def finalize(r: RawIngredient, *, small_solids_in_tbsp: bool = False) -> Ing:
     name = r.name.strip()
     if r.note and r.note.strip():
         name = f"{name} ({r.note.strip()})"
@@ -127,7 +130,7 @@ def finalize(r: RawIngredient) -> Ing:
         elif oq is not None and ou in MASS_G:
             ml = oq * MASS_G[ou] / density(name)
         elif mq is not None:
-            ml = mq / density(name) if r.metric_unit == "g" else mq
+            ml = mq / density(name) if r.metric_unit == "g" else mq * VOLUME_ML.get(r.metric_unit, 1)
         else:
             return Ing(name=name)
         return Ing(name=name, quantity=round_metric(ml), unit="ml")
@@ -139,8 +142,40 @@ def finalize(r: RawIngredient) -> Ing:
         g = mq
     elif oq is not None and ou in VOLUME_ML:
         g = oq * VOLUME_ML[ou] * density(name)
-    elif mq is not None and r.metric_unit == "ml":
-        g = mq * density(name)
+    elif mq is not None and r.metric_unit in VOLUME_ML:
+        g = mq * VOLUME_ML[r.metric_unit] * density(name)
     else:
         return Ing(name=name)
+
+    if small_solids_in_tbsp:
+        # A supplied volume is more reliable for this threshold than an estimated weight.
+        if oq is not None and ou in VOLUME_ML:
+            ml = oq * VOLUME_ML[ou]
+        elif oq is None and mq is not None and r.metric_unit in VOLUME_ML:
+            ml = mq * VOLUME_ML[r.metric_unit]
+        else:
+            ml = g / density(name)
+        if 0 < ml < VOLUME_ML["tbsp"]:
+            if oq is not None and ou == "tbsp":
+                return Ing(name=name, quantity=oq, unit="tbsp")
+            tbsp = ml / VOLUME_ML["tbsp"]
+            rounded = float(f"{tbsp:.6g}")
+            return Ing(name=name, quantity=rounded if rounded < 1 else tbsp, unit="tbsp")
     return Ing(name=name, quantity=round_metric(g), unit="g")
+
+
+LIQUID_WORDS = ("water", "wasser", "milk", "milch", "oil", "öl", "stock", "brühe", "broth", "wine", "wein",
+                "juice", "saft", "vinegar", "essig", "cream", "sahne", "sauce", "beer", "bier")
+
+
+def to_metric(item: Ing, *, small_solids_in_tbsp: bool = False) -> Ing:
+    """Normalize a hand-typed spoon, cup or imperial amount."""
+    unit = norm_unit(item.unit)
+    known = unit in VOLUME_ML or unit in MASS_G
+    if item.quantity is None or not known or unit in ("g", "ml"):
+        return item
+    liquid = any(w in item.name.lower() for w in LIQUID_WORDS)
+    return finalize(RawIngredient(
+        name=item.name, note="", original_quantity=item.quantity, original_unit=unit,
+        kind="liquid" if liquid else "solid", metric_quantity=None, metric_unit="ml" if liquid else "g"),
+        small_solids_in_tbsp=small_solids_in_tbsp)

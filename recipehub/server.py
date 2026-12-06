@@ -8,17 +8,21 @@ import logging
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Annotated
+from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, StringConstraints
 
-from . import generator, vault
+from . import drafts, generator, index as recipe_index, manual, translations, vault
 from .config import CFG
 from .llm import LLMError
+from .pipeline import ConversionRejected, build_recipe
 from .schema import Idea, Recipe
+from .validate import errors
 
 STATIC = Path(__file__).parent / "static"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -26,6 +30,11 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    stats = recipe_index.sync()
+    if stats["added_or_updated"] or stats["deleted"]:
+        vault.event(
+            f"Indexed {stats['total']} notes ({stats['added_or_updated']} updated, {stats['deleted']} removed)"
+        )
     stop = threading.Event()
     t = threading.Thread(target=vault.watch_forever, args=(stop,), daemon=True)
     if not getattr(app.state, "no_watch", False):
@@ -49,21 +58,144 @@ def manifest():
 
 
 @app.get("/api/recipes")
-def recipes():
-    done, pending = vault.list_recipes()
+def recipes(
+    q: str | None = None,
+    group: str | None = None,
+    tag: str | None = None,
+    max_min: int | None = None,
+    max_kcal: int | None = None,
+    sort: str | None = None,
+    limit: int | None = None,
+    offset: int = 0,
+    lang: str = "en",
+):
+    norm_lang = (lang or "en").strip().lower()
+    if norm_lang != "ru":
+        result = recipe_index.query_recipes(
+            q=q,
+            group=group,
+            tag=tag,
+            max_min=max_min,
+            max_kcal=max_kcal,
+            sort=sort,
+            limit=limit,
+            offset=offset,
+        )
+        return {
+            **result,
+            "draft_count": drafts.count_open(),
+        }
+
+    base_res = recipe_index.query_recipes(
+        q=None,
+        group=group,
+        tag=tag,
+        max_min=max_min,
+        max_kcal=max_kcal,
+        sort=sort,
+        limit=None,
+        offset=0,
+    )
+    base_items = base_res["recipes"]
+    base_by_path = {item["path"]: item for item in base_items}
+
+    if q and q.strip():
+        ru_paths = translations.search_paths("ru", q)
+        en_res = recipe_index.query_recipes(
+            q=q,
+            group=group,
+            tag=tag,
+            max_min=max_min,
+            max_kcal=max_kcal,
+            sort=sort,
+            limit=None,
+            offset=0,
+            sync_first=False,
+        )
+        seen: set[str] = set()
+        items: list[dict] = []
+        for p in ru_paths:
+            if p in base_by_path and p not in seen:
+                seen.add(p)
+                items.append(base_by_path[p])
+        for item in en_res["recipes"]:
+            p = item["path"]
+            if p not in seen:
+                seen.add(p)
+                items.append(item)
+    else:
+        items = list(base_items)
+
+    canonical_recipes, _ = recipe_index.list_all_recipes(sync_first=False)
+    hashes = {r.path: translations.source_hash(r) for r in canonical_recipes}
+    tr_map = translations.get_translations_map(
+        [item["path"] for item in items], "ru", hashes
+    )
+
+    out_items: list[dict] = []
+    for item in items:
+        entry = dict(item)
+        status, tr_data = tr_map.get(entry["path"], ("missing", None))
+        if tr_data is not None:
+            if tr_data.get("title"):
+                entry["title"] = tr_data["title"]
+            if "description" in tr_data:
+                entry["description"] = tr_data["description"]
+            if isinstance(tr_data.get("tags"), list) and len(tr_data["tags"]) == len(entry.get("tags", [])):
+                entry["tags"] = list(tr_data["tags"])
+            tr_parts = [
+                tr_data.get("title", ""),
+                tr_data.get("description", ""),
+                " ".join(tr_data.get("tags", [])),
+            ]
+            for g in tr_data.get("groups", []):
+                if isinstance(g, dict):
+                    tr_parts.append(g.get("title", ""))
+                    tr_parts.extend(g.get("items", []))
+            tr_search = " ".join(p for p in tr_parts if p).lower()
+            orig_search = entry.get("search", "")
+            entry["search"] = f"{tr_search} {orig_search}".strip()
+        entry["translation_status"] = status
+        out_items.append(entry)
+
+    effective_sort = (sort or ("relevance" if (q and q.strip()) else "alpha")).strip().lower()
+    if effective_sort == "alpha":
+        out_items.sort(key=lambda x: x["title"].lower())
+
+    total = len(out_items)
+    if limit is not None:
+        start = max(int(offset), 0)
+        end = start + max(int(limit), 0)
+        out_items = out_items[start:end]
+
     return {
-        "recipes": [
-            {"path": r.path, "title": r.title, "tags": r.tags, "servings": r.servings,
-             "total_min": (r.prep_min or 0) + (r.cook_min or 0) or None,
-             "search": " ".join([r.title, *r.tags, *(i.name for g in r.groups for i in g.items)]).lower()}
-            for r in sorted(done, key=lambda r: r.title.lower())
-        ],
-        "pending": pending,
+        "recipes": out_items,
+        "pending": base_res["pending"],
+        "total": total,
+        "draft_count": drafts.count_open(),
     }
 
 
 @app.get("/api/recipe")
-def recipe(path: str):
+def recipe(path: str, lang: str = "en"):
+    r = _load_recipe(path)
+    try:
+        rel_dir = CFG.recipes_dir.relative_to(CFG.vault_dir).as_posix()
+    except ValueError:
+        rel_dir = ""
+    norm_lang = (lang or "en").strip().lower()
+    if norm_lang == "ru":
+        r, status = _recipe_in_russian(r)
+        return {
+            **r.model_dump(),
+            "vault": CFG.vault_dir.name,
+            "recipes_subdir": rel_dir,
+            "translation_status": status,
+        }
+    return {**r.model_dump(), "vault": CFG.vault_dir.name, "recipes_subdir": rel_dir}
+
+
+def _load_recipe(path: str) -> Recipe:
     try:
         p = vault.resolve(path)
     except ValueError:
@@ -72,6 +204,65 @@ def recipe(path: str):
     if not r:
         raise HTTPException(404, "not found or not converted yet")
     return r
+
+
+def _recipe_in_russian(r: Recipe) -> tuple[Recipe, str]:
+    status, data = translations.get_translation(r.path, "ru", translations.source_hash(r))
+    if data is None:
+        return r, status
+    result = translations.apply_translation(r, data)
+    result.group = r.group
+    return result, status
+
+
+class TranslateIn(BaseModel):
+    path: str
+    lang: str = "ru"
+
+
+@app.post("/api/recipe/translate")
+async def recipe_translate(body: TranslateIn):
+    try:
+        p = vault.resolve(body.path)
+    except ValueError:
+        raise HTTPException(400, "bad path")
+    r = vault.load_recipe(p) if p.exists() else None
+    if not r:
+        raise HTTPException(404, "not found or not converted yet")
+    norm_lang = (body.lang or "ru").strip().lower()
+    try:
+        tr_data = await run_in_threadpool(translations.translate_and_save, r, norm_lang)
+    except (LLMError, ValueError) as e:
+        raise HTTPException(502, str(e))
+    canon_group = r.group
+    r = translations.apply_translation(r, tr_data)
+    r.group = canon_group
+    try:
+        rel_dir = CFG.recipes_dir.relative_to(CFG.vault_dir).as_posix()
+    except ValueError:
+        rel_dir = ""
+    return {
+        **r.model_dump(),
+        "vault": CFG.vault_dir.name,
+        "recipes_subdir": rel_dir,
+        "translation_status": "ok",
+    }
+
+
+class GroupIn(BaseModel):
+    path: str
+    group: str = ""
+
+
+@app.post("/api/recipe/group")
+def recipe_group(body: GroupIn):
+    try:
+        r = vault.set_recipe_group(body.path, body.group)
+    except ValueError:
+        raise HTTPException(400, "bad path")
+    if not r:
+        raise HTTPException(404, "not found or not converted yet")
+    return {"group": r.group}
 
 
 @app.get("/api/status")
@@ -95,6 +286,7 @@ class IdeasIn(BaseModel):
     servings: int = 2
     max_minutes: int | None = None
     wishes: str = ""
+    language: str | None = None
 
 
 class GenerateIn(IdeasIn):
@@ -103,6 +295,299 @@ class GenerateIn(IdeasIn):
 
 class SaveIn(BaseModel):
     recipe: Recipe
+
+
+class DraftRevision(BaseModel):
+    revision: int
+
+
+class DraftDecision(DraftRevision):
+    section: drafts.Section
+    decision: drafts.Decision
+    recipe: Recipe | None = None
+
+
+class DraftApproval(DraftRevision):
+    learn: bool = False
+
+
+class AskIn(BaseModel):
+    message: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
+    language: str | None = None
+
+
+class ImproveIn(AskIn):
+    path: str
+
+
+# Keep recent requests available across a page reload, and run one at a time on the Mac.
+_requests: dict[str, dict] = {}
+_requests_lock = threading.Lock()
+
+
+def _run_request(request_id: str, message: str | AskIn | GenerateIn, original_recipe: Recipe | None = None):
+    def update(**values):
+        with _requests_lock:
+            _requests[request_id].update(values)
+
+    try:
+        if isinstance(message, ImproveIn) and original_recipe is not None:
+            lang = generator.detect_language(" ".join([original_recipe.title, original_recipe.description, *original_recipe.steps]))
+            prompt = generator.improvement_prompt(original_recipe, message.message, language=lang)
+            raw = generator.draft_improvement(prompt)
+            draft = drafts.Draft(
+                id=request_id, request=message.message, original_raw=raw,
+                original=original_recipe,
+                recipe=original_recipe.model_copy(deep=True, update={"source": "generated"}),
+                language=lang,
+            )
+            try:
+                corrected, draft.reviewer, draft.review_notes = generator.review_draft(
+                    raw, prompt, lambda stage, model: update(stage=stage, reviewer=model),
+                )
+            except LLMError as error:
+                draft.review_error = str(error)
+                corrected = raw.model_copy(deep=True)
+            update(stage="validating")
+            try:
+                generator._prepare_request_recipe(corrected, reviewed=True)
+                draft.suggested = drafts.build_improvement(corrected, original_recipe)
+            except ValueError as error:
+                raise LLMError(str(error)) from error
+            drafts.create(draft)
+            update(stage="done", draft_id=request_id, reviewer=draft.reviewer)
+            return
+
+        if isinstance(message, (str, AskIn)):
+            request_text = message if isinstance(message, str) else message.message
+            req_lang = None if isinstance(message, str) else message.language
+            lang = (req_lang if req_lang in ("en", "ru") else None) or generator.detect_language(request_text)
+            request = request_text
+            prompt = generator.request_prompt(request_text, language=lang)
+            raw = generator.draft_recipe(request_text, language=lang)
+        else:
+            req_lang = message.language
+            detect_src = f"{message.idea.title} {message.wishes}".strip()
+            lang = (req_lang if req_lang in ("en", "ru") else None) or generator.detect_language(detect_src)
+            prompt, raw = generator.pantry_draft(
+                _clean(message.items), message.idea, message.servings, message.wishes, language=lang
+            )
+            request = prompt
+        original = raw.model_copy(deep=True)
+        generator._prepare_request_recipe(original, reviewed=False)
+        recipe = build_recipe(original, source="generated", include_nutrition=False)
+        recipe.tags = list(dict.fromkeys(recipe.tags + ["generated"]))
+        draft = drafts.Draft(
+            id=request_id,
+            request=request,
+            original_raw=raw,
+            original=recipe,
+            recipe=recipe.model_copy(deep=True),
+            language=lang,
+        )
+        try:
+            corrected, draft.reviewer, draft.review_notes = generator.review_draft(
+                raw, prompt, lambda stage, model: update(stage=stage, reviewer=model),
+            )
+            if draft.reviewer and corrected.is_recipe:
+                draft.suggested = build_recipe(corrected, source="generated", include_nutrition=False)
+                draft.suggested.tags = list(dict.fromkeys(draft.suggested.tags + ["generated"]))
+            elif draft.reviewer:
+                draft.review_error = "The reviewer did not recommend this recipe."
+        except LLMError as error:
+            draft.review_error = str(error)
+        drafts.create(draft)
+        update(stage="done", draft_id=request_id, reviewer=draft.reviewer)
+    except LLMError as error:
+        logging.getLogger(__name__).warning("Recipe request failed: %s", error)
+        with _requests_lock:
+            stage = _requests[request_id]["stage"]
+        details = {
+            "drafting": "Ollama could not draft the recipe. Check that the local model is running and try again.",
+            "reviewing": "Recipe review failed.",
+            "validating": "Recipe validation failed.",
+            "nutrition": "Recipe nutrition lookup failed.",
+        }
+        message = str(error)
+        prefix = "Model call failed: "
+        if message.startswith(prefix):
+            message = f"{details[stage]} {message.removeprefix(prefix)[:300]}"
+        update(stage="failed", error=message)
+    except Exception:
+        logging.getLogger(__name__).exception("Recipe request failed")
+        update(stage="failed", error="Recipe generation failed. Try again.")
+
+
+@app.get("/api/ask")
+def ask_settings():
+    available = generator.reviewers() if CFG.recipe_review else {}
+    return {"review": CFG.recipe_review, "reviewers": list(available.values()),
+            "cloud_review": [label for backend, label in available.items() if backend != "ollama"]}
+
+
+@app.post("/api/ask", status_code=202)
+def ask(body: AskIn):
+    return _start_request(body)
+
+
+@app.post("/api/drafts/from-idea", status_code=202)
+def draft_from_idea(body: GenerateIn):
+    return _start_request(body)
+
+
+@app.post("/api/drafts/from-recipe", status_code=202)
+def improve_recipe(body: ImproveIn):
+    original = _load_recipe(body.path)
+    if body.language == "ru":
+        original, _ = _recipe_in_russian(original)
+    return _start_request(body, original)
+
+
+def _start_request(message: str | AskIn | GenerateIn, original_recipe: Recipe | None = None):
+    with _requests_lock:
+        if any(job["stage"] not in ("done", "failed") for job in _requests.values()):
+            raise HTTPException(409, "A recipe request is already running. Try again when it finishes.")
+        if len(_requests) >= 8:
+            del _requests[next(iter(_requests))]
+        request_id = uuid4().hex
+        _requests[request_id] = {"stage": "drafting"}
+        try:
+            threading.Thread(target=_run_request, args=(request_id, message, original_recipe), daemon=True).start()
+        except RuntimeError:
+            del _requests[request_id]
+            raise
+    return {"id": request_id}
+
+
+@app.get("/api/ask/{request_id}")
+def ask_status(request_id: str):
+    with _requests_lock:
+        job = _requests.get(request_id)
+        if job is None:
+            raise HTTPException(404, "This request has expired. Submit it again to get a new recipe.")
+        return job.copy()
+
+
+@app.get("/api/drafts")
+def list_drafts():
+    return drafts.list_open()
+
+
+@app.get("/api/drafts/{draft_id}")
+def get_draft(draft_id: str):
+    return _draft_action(lambda: _draft_view(draft_id))
+
+
+def _draft_view(draft_id: str):
+    draft, path = drafts.get(draft_id)
+    return draft.public() | {"approved_path": path}
+
+
+def _draft_action(action):
+    try:
+        return action()
+    except drafts.Missing as error:
+        raise HTTPException(404, str(error)) from error
+    except drafts.Conflict as error:
+        raise HTTPException(409, str(error)) from error
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+
+
+@app.post("/api/drafts/{draft_id}/section")
+def set_draft_section(draft_id: str, body: DraftDecision):
+    return _draft_action(lambda: drafts.decide(draft_id, body.revision, body.section, body.decision, body.recipe).public())
+
+
+@app.post("/api/drafts/{draft_id}/approve")
+def approve_draft(draft_id: str, body: DraftApproval):
+    return _draft_action(lambda: drafts.approve(draft_id, body.revision, body.learn))
+
+
+@app.post("/api/drafts/{draft_id}/discard")
+def discard_draft(draft_id: str, body: DraftRevision):
+    _draft_action(lambda: drafts.discard(draft_id, body.revision))
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ add a recipe by hand
+
+class IngredientsIn(BaseModel):
+    lines: list[str] = []
+    text: str = ""  # one ingredient per line
+
+
+class ManualIn(BaseModel):
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+    course: str = ""
+    ingredients: list[str]
+    method: str = ""
+    notes: str = ""
+    servings: int | None = None
+
+
+_manual_jobs: dict[str, dict] = {}
+
+
+@app.get("/api/courses")
+def courses():
+    return {"courses": manual.list_courses(), "units": manual.FORM_UNITS}
+
+
+@app.post("/api/ingredients/parse")
+def parse_ingredients(body: IngredientsIn):
+    lines = [*body.lines, *manual.split_text(body.text)][:manual.MAX_INGREDIENTS + 1]
+    return {"items": [p.public() for p in manual.parse_lines(lines)]}
+
+
+def _run_manual(job_id: str, body: ManualIn):
+    def update(**values):
+        with _requests_lock:
+            _manual_jobs[job_id].update(values)
+
+    try:
+        path = manual.add_recipe(body.title, body.course, body.ingredients, body.method, body.notes, body.servings,
+                                 stage=lambda name: update(stage=name))
+        update(stage="done", path=path)
+    except ConversionRejected as error:
+        update(stage="failed", error="The recipe broke the note format: " + "; ".join(i.message for i in errors(error.issues))[:500])
+    except ValueError as error:
+        update(stage="failed", error=str(error))
+    except LLMError as error:
+        logging.getLogger(__name__).warning("Manual recipe failed: %s", error)
+        update(stage="failed", error=f"The model could not tidy the recipe: {str(error)[:300]}")
+    except Exception:
+        logging.getLogger(__name__).exception("Manual recipe failed")
+        update(stage="failed", error="Saving the recipe failed. Try again.")
+
+
+@app.post("/api/recipes/manual", status_code=202)
+def add_manual(body: ManualIn):
+    try:
+        manual.course_dir(body.course)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    bad = [p for p in manual.parse_lines(body.ingredients) if not p.ok]
+    if bad or not any(l.strip() for l in body.ingredients):
+        raise HTTPException(422, "; ".join(f"{p.line!r}: {p.error}" for p in bad[:5]) or "Add at least one ingredient.")
+    with _requests_lock:
+        if any(job["stage"] not in ("done", "failed") for job in _manual_jobs.values()):
+            raise HTTPException(409, "A recipe is already being added. Try again when it finishes.")
+        if len(_manual_jobs) >= 8:
+            del _manual_jobs[next(iter(_manual_jobs))]
+        job_id = uuid4().hex
+        _manual_jobs[job_id] = {"stage": "converting"}
+    threading.Thread(target=_run_manual, args=(job_id, body), daemon=True).start()
+    return {"id": job_id}
+
+
+@app.get("/api/recipes/manual/{job_id}")
+def manual_status(job_id: str):
+    with _requests_lock:
+        job = _manual_jobs.get(job_id)
+        if job is None:
+            raise HTTPException(404, "This request has expired. Submit the recipe again.")
+        return job.copy()
 
 
 def _clean(items: list[str]) -> list[str]:
@@ -116,7 +601,9 @@ async def ideas(body: IdeasIn):
     if not items:
         raise HTTPException(400, "list is empty")
     try:
-        return {"ideas": await run_in_threadpool(generator.ideas, items, body.servings, body.max_minutes, body.wishes)}
+        return {"ideas": await run_in_threadpool(
+            generator.ideas, items, body.servings, body.max_minutes, body.wishes, language=body.language
+        )}
     except LLMError as e:
         raise HTTPException(502, str(e))
 
@@ -124,7 +611,9 @@ async def ideas(body: IdeasIn):
 @app.post("/api/generate")
 async def generate(body: GenerateIn):
     try:
-        return await run_in_threadpool(generator.generate, _clean(body.items), body.idea, body.servings, body.wishes)
+        return await run_in_threadpool(
+            generator.generate, _clean(body.items), body.idea, body.servings, body.wishes, language=body.language
+        )
     except LLMError as e:
         raise HTTPException(502, str(e))
 

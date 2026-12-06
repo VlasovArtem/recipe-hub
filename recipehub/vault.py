@@ -4,23 +4,24 @@ from __future__ import annotations
 import collections
 import datetime as dt
 import hashlib
-import json
 import logging
 import os
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from . import index, translations
 from .config import CFG
-from .markdown_io import is_canonical, parse, render
-from .pipeline import convert_text
+from .markdown_io import render
+from .pipeline import ConversionRejected, convert_text
 from .schema import Recipe
 
 log = logging.getLogger("recipehub.vault")
 EVENTS: collections.deque = collections.deque(maxlen=50)
 _lock = threading.Lock()
-_cache: dict[str, tuple[float, Recipe]] = {}
+_save_lock = threading.Lock()
 
 
 def event(msg: str) -> None:
@@ -28,21 +29,12 @@ def event(msg: str) -> None:
     EVENTS.appendleft({"time": dt.datetime.now().strftime("%H:%M:%S"), "msg": msg})
 
 
-def _skip_dir(p: Path) -> bool:
-    rel = p.relative_to(CFG.recipes_dir)
-    return any(part.startswith((".", "_")) for part in rel.parts[:-1])
-
-
 def iter_notes():
-    if not CFG.recipes_dir.exists():
-        return
-    for p in sorted(CFG.recipes_dir.rglob("*.md")):
-        if not _skip_dir(p) and not p.name.startswith(("_", ".")):
-            yield p
+    return index.iter_notes()
 
 
 def rel(p: Path) -> str:
-    return p.relative_to(CFG.recipes_dir).with_suffix("").as_posix()
+    return index.rel_path(p)
 
 
 def resolve(relpath: str) -> Path:
@@ -54,30 +46,19 @@ def resolve(relpath: str) -> Path:
 
 def load_recipe(p: Path) -> Recipe | None:
     try:
-        mtime = p.stat().st_mtime
-        key = str(p)
-        if key in _cache and _cache[key][0] == mtime:
-            return _cache[key][1]
-        text = p.read_text(encoding="utf-8")
-        if not is_canonical(text):
-            return None
-        r = parse(text, rel(p))
-        _cache[key] = (mtime, r)
-        return r
+        st = p.stat()
+        key = rel(p)
+        hit, cached = index.get_cached_recipe(key, st.st_mtime_ns, st.st_size)
+        if hit:
+            return cached
+        return index.upsert_file(p)
     except (OSError, ValueError) as e:
         log.warning("cannot read %s: %s", p, e)
         return None
 
 
 def list_recipes() -> tuple[list[Recipe], list[str]]:
-    done, pending = [], []
-    for p in iter_notes():
-        r = load_recipe(p)
-        if r:
-            done.append(r)
-        else:
-            pending.append(rel(p))
-    return done, pending
+    return index.list_all_recipes()
 
 
 def safe_filename(title: str) -> str:
@@ -95,45 +76,52 @@ def write_atomic(p: Path, text: str) -> None:
 def save_new(r: Recipe, subfolder: str = "") -> str:
     folder = CFG.recipes_dir / subfolder
     base = safe_filename(r.title)
-    p, n = folder / f"{base}.md", 2
-    while p.exists():
-        p, n = folder / f"{base} ({n}).md", n + 1
-    write_atomic(p, render(r))
+    with _save_lock:
+        p, n = folder / f"{base}.md", 2
+        while p.exists():
+            p, n = folder / f"{base} ({n}).md", n + 1
+        write_atomic(p, render(r))
+        index.upsert_file(p, r)
     return rel(p)
+
+
+def set_recipe_group(relpath: str, group: str) -> Recipe | None:
+    p = resolve(relpath)
+    r = load_recipe(p) if p.exists() else None
+    if not r:
+        return None
+    r.group = group.strip()
+    write_atomic(p, render(r))
+    index.upsert_file(p, r)
+    return r
 
 
 # ------------------------------------------------------------------ background job
 
-def _load_state() -> dict:
-    try:
-        return json.loads(CFG.state_file.read_text())
-    except (OSError, ValueError):
-        return {}
 
-
-def _save_state(state: dict) -> None:
-    CFG.state_file.parent.mkdir(parents=True, exist_ok=True)
-    CFG.state_file.write_text(json.dumps(state, indent=1))
-
-
-def convert_file(p: Path, state: dict) -> None:
+def convert_file(p: Path) -> None:
     text = p.read_text(encoding="utf-8")
     digest = hashlib.sha256(text.encode()).hexdigest()
     key = rel(p)
-    prev = state.get(key, {})
+    prev = index.get_conversion_state(key) or {}
     if prev.get("hash") == digest and (prev.get("status") == "not_recipe" or prev.get("fails", 0) >= 3):
         return
     event(f"Converting “{key}”…")
     t0 = time.time()
     try:
         recipe = convert_text(text, p.stem)
+    except ConversionRejected as e:  # checked and refused: retrying the same text would only repeat it
+        index.set_conversion_state(key, {"hash": digest, "status": "rejected", "fails": 3,
+                                         "error": str(e)})
+        event(f"Rejected “{key}”: {str(e)[:200]}")
+        return
     except Exception as e:  # keep the loop alive
         fails = prev.get("fails", 0) + 1 if prev.get("hash") == digest else 1
-        state[key] = {"hash": digest, "status": "failed", "fails": fails, "error": str(e)[:300]}
+        index.set_conversion_state(key, {"hash": digest, "status": "failed", "fails": fails, "error": str(e)[:300]})
         event(f"Failed “{key}” ({fails}/3): {str(e)[:120]}")
         return
     if recipe is None:
-        state[key] = {"hash": digest, "status": "not_recipe"}
+        index.set_conversion_state(key, {"hash": digest, "status": "not_recipe"})
         event(f"Skipped “{key}”: not a recipe")
         return
     if p.read_text(encoding="utf-8") != text:
@@ -148,29 +136,45 @@ def convert_file(p: Path, state: dict) -> None:
     os.replace(p, original)
     recipe.source = f"[[{original.relative_to(CFG.vault_dir).with_suffix('').as_posix()}]]"
     write_atomic(p, render(recipe))
-    state.pop(key, None)
+    index.upsert_file(p, recipe)
+    index.set_conversion_state(key, None)
+    if CFG.auto_translate:
+        try:
+            translations.translate_and_save(recipe, "ru")
+        except Exception as e:
+            log.warning("Auto-translation failed for %s: %s", key, e)
     event(f"Converted “{key}” in {time.time() - t0:.0f}s")
 
 
-def scan_once() -> int:
+def scan_once(folder: str | None = None) -> int:
+    """Convert pending notes; with folder, only those under that top-level folder of the recipes folder."""
     if not _lock.acquire(blocking=False):
         return 0
     try:
-        state = _load_state()
-        count = 0
+        index.sync()
         now = time.time()
-        for p in iter_notes():
+        todo: list[Path] = []
+        for key in index.list_pending_paths(folder, sync_first=False):
             try:
+                p = resolve(key)
                 if now - p.stat().st_mtime < CFG.settle_seconds:
                     continue  # still being edited or synced
-                if is_canonical(p.read_text(encoding="utf-8")):
-                    continue
-            except OSError:
+            except (OSError, ValueError):
                 continue
-            convert_file(p, state)
-            count += 1
-            _save_state(state)
-        return count
+            todo.append(p)
+        if not todo:
+            return 0
+
+        def work(p: Path) -> None:
+            try:
+                convert_file(p)
+            except OSError as e:  # the note moved or vanished meanwhile
+                event(f"Could not convert “{rel(p)}”: {e}")
+
+        # WORKERS > 1 converts several notes at once; worth it for a cloud model, not for local Ollama.
+        with ThreadPoolExecutor(max_workers=CFG.workers) as pool:
+            list(pool.map(work, todo))
+        return len(todo)
     finally:
         _lock.release()
 

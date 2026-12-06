@@ -1,0 +1,31 @@
+#compdef hub
+# zsh completion for the Recipe Hub `hub` command. install.sh links it into zsh's fpath.
+
+_hub() {
+  local -a commands
+  commands=(
+    'start:Start the server'
+    'stop:Stop the server'
+    'restart:Stop and start again, picking up changes to .env'
+    'status:Show whether the server is running and answering'
+    'logs:Show and follow the log'
+    'open:Open Recipe Hub in the browser'
+    'ip:Show the address to open from a phone on the same Wi-Fi'
+    'help:Show help'
+  )
+
+  if (( CURRENT == 2 )); then
+    _describe -t commands 'hub command' commands
+    return
+  fi
+
+  case "$words[2]" in
+    logs)
+      _arguments \
+        '-n[number of lines to show]:lines:(20 50 100 200 500)' \
+        '(-F --no-follow)'{-F,--no-follow}"[print and exit, don't follow]"
+      ;;
+  esac
+}
+
+_hub "$@"

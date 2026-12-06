@@ -1,8 +1,12 @@
-"""Ollama calls with JSON-schema constrained output, validated by pydantic."""
+"""Model calls (local Ollama or the Claude Code CLI) with JSON-schema constrained output, validated by pydantic."""
 from __future__ import annotations
 
 import copy
+import json
 import logging
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TypeVar
 
 import httpx
@@ -34,31 +38,142 @@ def _inline_refs(schema: dict) -> dict:
     return walk(schema)
 
 
-def chat_json(model_cls: type[T], system: str, user: str, temperature: float = 0.2, retries: int = 2) -> T:
+def chat_json(
+    model_cls: type[T], system: str, user: str, temperature: float = 0.2, retries: int = 2,
+    *, backend: str | None = None, think: bool | None = None, model: str | None = None,
+    timeout: float | None = None,
+) -> T:
+    schema = _inline_refs(model_cls.model_json_schema())
+    backend = backend or CFG.llm_backend
+    last_error: Exception | None = None
+    for attempt in range(1, retries + 2):
+        try:
+            if backend == "claude":
+                result = _claude(schema, system, user, temperature, timeout=timeout)
+            elif backend == "codex":
+                result = _codex(schema, system, user, timeout)
+            elif backend == "agy":
+                result = _agy(schema, system, user, timeout)
+            else:
+                result = _ollama(schema, system, user, temperature, think, model=model, timeout=timeout)
+            return model_cls.model_validate(result)
+        except (LLMError, httpx.HTTPError, KeyError, ValidationError, ValueError, OSError, subprocess.SubprocessError) as e:
+            last_error = e
+            log.warning("LLM attempt %d failed: %s", attempt, str(e)[:300])
+    raise LLMError(f"Model call failed: {last_error}")
+
+
+def _ollama(schema: dict, system: str, user: str, temperature: float, think: bool | None = None,
+            *, model: str | None = None, timeout: float | None = None) -> dict:
     payload = {
-        "model": CFG.model,
+        "model": model or CFG.model,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-        "format": _inline_refs(model_cls.model_json_schema()),
+        "format": schema,
         "stream": False,
         "options": {"temperature": temperature, "num_ctx": CFG.num_ctx},
     }
-    if CFG.think is not None:
-        payload["think"] = CFG.think
+    think = CFG.think if think is None else think
+    if think is not None:
+        payload["think"] = think
+    r = httpx.post(f"{CFG.ollama_url}/api/chat", json=payload, timeout=timeout or CFG.timeout)
+    if r.status_code == 400 and "think" in r.text.lower() and "think" in payload:
+        payload.pop("think")  # model has no thinking switch
+        r = httpx.post(f"{CFG.ollama_url}/api/chat", json=payload, timeout=timeout or CFG.timeout)
+    r.raise_for_status()
+    return json.loads(r.json()["message"]["content"])
 
-    last_error: Exception | None = None
-    attempts = 0
-    while attempts <= retries:
-        attempts += 1
-        try:
-            r = httpx.post(f"{CFG.ollama_url}/api/chat", json=payload, timeout=CFG.timeout)
-            if r.status_code == 400 and "think" in r.text.lower() and "think" in payload:
-                payload.pop("think")  # model has no thinking switch
-                attempts -= 1
+
+# Claude Code in print mode, signed in with the user's subscription. Isolated from the user's
+# settings, hooks, MCP servers, skills and tools: it only answers with JSON matching the schema.
+# (--bare would isolate too, but it does not use the subscription login.)
+_CLAUDE_CWD = CFG.state_file.parent / "claude-cwd"
+
+
+def _claude(schema: dict, system: str, user: str, temperature: float, *, timeout: float | None = None) -> dict:
+    _CLAUDE_CWD.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        CFG.claude_bin, "-p",
+        "--model", CFG.claude_model,
+        "--system-prompt", system,
+        "--json-schema", json.dumps(schema),
+        "--output-format", "json",
+        "--tools", "",
+        "--setting-sources", "",
+        "--strict-mcp-config",
+        "--disable-slash-commands",
+        "--no-session-persistence",
+    ]
+    proc = subprocess.run(cmd, input=user, capture_output=True, text=True, cwd=_CLAUDE_CWD,
+                          timeout=timeout or CFG.timeout)
+    try:
+        out = json.loads(proc.stdout)
+    except ValueError:
+        raise LLMError(f"claude exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:300]}")
+    if out.get("is_error") or out.get("structured_output") is None:
+        raise LLMError(f"claude: {str(out.get('result') or out.get('subtype'))[:300]}")
+    return out["structured_output"]
+
+
+def _codex(schema: dict, system: str, user: str, timeout: float | None) -> dict:
+    def enforce_strict(node):
+        if isinstance(node, dict):
+            node.pop("default", None)
+            if node.get("type") == "object":
+                node["additionalProperties"] = False
+                properties = node.get("properties", {})
+                node["required"] = list(properties)
+                for field in properties.values():
+                    enforce_strict(field)
+            for key in ("items", "anyOf", "allOf", "oneOf"):
+                if key in node:
+                    enforce_strict(node[key])
+        elif isinstance(node, list):
+            for value in node:
+                enforce_strict(value)
+
+    schema = copy.deepcopy(schema)
+    enforce_strict(schema)
+    with TemporaryDirectory(prefix="recipehub-review-") as directory:
+        schema_path = Path(directory) / "schema.json"
+        result_path = Path(directory) / "result.json"
+        schema_path.write_text(json.dumps(schema), encoding="utf-8")
+        cmd = [
+            CFG.codex_bin, "exec", "--ephemeral", "--ignore-user-config", "--ignore-rules",
+            "--model", CFG.codex_model, "-c", f"model_reasoning_effort={json.dumps(CFG.codex_reasoning_effort)}",
+            "--skip-git-repo-check", "--sandbox", "read-only", "--disable", "shell_tool",
+            "-c", 'approval_policy="never"', "-c", 'web_search="disabled"',
+            "--output-schema", str(schema_path), "--output-last-message", str(result_path), "-",
+        ]
+        proc = subprocess.run(cmd, input=f"{system}\n\n{user}", capture_output=True, text=True, cwd=directory,
+                              timeout=timeout or CFG.timeout)
+        if proc.returncode:
+            raise LLMError(f"Codex exited {proc.returncode}: {proc.stderr.strip()[-300:]}")
+        return json.loads(result_path.read_text(encoding="utf-8"))
+
+
+def _agy(schema: dict, system: str, user: str, timeout: float | None) -> dict:
+    permissions = {key: [] for key in ("allow", "ask")}
+    permissions["deny"] = [f"{action}(*)" for action in (
+        "read_file", "write_file", "read_url", "execute_url", "command", "mcp",
+    )]
+    with TemporaryDirectory(prefix="recipehub-review-") as directory:
+        cmd = [
+            CFG.agy_bin, "--mode", "plan", "--sandbox", "--disable-slash-commands",
+            "--model", CFG.agy_model,
+            "--settings", json.dumps({"toolPermission": "strict", "permissions": permissions}),
+            "--input-format", "stream-json", "--output-format", "stream-json",
+            "--json-schema", json.dumps(schema),
+        ]
+        prompt = json.dumps({"event": "user", "message": {"content": f"{system}\n\n{user}"}}) + "\n"
+        proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, cwd=directory,
+                              timeout=timeout or CFG.timeout)
+        for line in reversed(proc.stdout.splitlines()):
+            if not line.startswith("{"):
                 continue
-            r.raise_for_status()
-            content = r.json()["message"]["content"]
-            return model_cls.model_validate_json(content)
-        except (httpx.HTTPError, KeyError, ValidationError, ValueError) as e:
-            last_error = e
-            log.warning("LLM attempt %d failed: %s", attempts, str(e)[:300])
-    raise LLMError(f"Model call failed: {last_error}")
+            event = json.loads(line)
+            if event.get("event") == "result":
+                out = event["result"]
+                if not proc.returncode and out.get("status") == "SUCCESS" and "structured_output" in out:
+                    return out["structured_output"]
+                raise LLMError(f"Antigravity: {str(out.get('error') or out.get('status'))[:300]}")
+        raise LLMError(f"Antigravity returned no result: {(proc.stderr or proc.stdout).strip()[-300:]}")

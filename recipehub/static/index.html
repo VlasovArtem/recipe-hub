@@ -11,6 +11,9 @@
 <meta name="theme-color" content="#1b1a18" media="(prefers-color-scheme: dark)">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/static/icon-180.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@600;700&family=Manrope:wght@400;500;600;700&display=swap">
 <link rel="stylesheet" href="/static/style.css">
 <title>Recipes</title>
 </head>
@@ -18,7 +21,12 @@
 <header class="bar">
   <a id="back" class="iconbtn" href="#/" aria-label="All recipes" hidden>‹</a>
   <h1 id="bartitle">Recipes</h1>
+  <button id="addtimer" class="chip" hidden title="Start a custom timer">⏱ +</button>
   <button id="wake" class="chip" hidden title="Keep the screen on while cooking">Screen on</button>
+  <div id="lang-toggle" class="lang-toggle" role="group" aria-label="Language">
+    <button type="button" data-lang="en">EN</button>
+    <button type="button" data-lang="ru">RU</button>
+  </div>
 </header>
 <main id="app"></main>
 <div id="timers" aria-live="polite"></div>

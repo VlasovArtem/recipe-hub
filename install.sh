@@ -1,6 +1,7 @@
 #!/bin/bash
 # Recipe Hub installer for macOS: venv + launchd agent (starts at login, restarts if it crashes).
 set -euo pipefail
+[ "$(id -u)" -eq 0 ] && { echo "Run without sudo: the launchd agent belongs to your user."; exit 1; }
 cd "$(dirname "$0")"
 DIR="$(pwd)"
 LABEL="com.recipehub.server"
@@ -23,9 +24,11 @@ echo "→ Python environment"
 .venv/bin/pip install -q -r requirements.txt
 
 echo "→ Checking Ollama"
-source <(grep -E '^(MODEL|OLLAMA_URL|PORT)=' .env)
-if curl -fsS "${OLLAMA_URL:-http://127.0.0.1:11434}/api/tags" >/dev/null 2>&1; then
-  curl -fsS "${OLLAMA_URL:-http://127.0.0.1:11434}/api/tags" | grep -q "\"${MODEL}\"" \
+# eval, not `source <(...)`: macOS's bash 3.2 reads nothing from process substitution with source.
+eval "$(grep -E '^(MODEL|OLLAMA_URL|PORT)=' .env)"
+MODEL="${MODEL:-qwen3.6:27b}"
+if TAGS="$(curl -fsS "${OLLAMA_URL:-http://127.0.0.1:11434}/api/tags" 2>/dev/null)"; then
+  grep -q "\"${MODEL}\"" <<<"$TAGS" \
     || echo "  Model $MODEL not found. Run:  ollama pull $MODEL"
 else
   echo "  Ollama is not running. Install it from ollama.com and open the app."
@@ -49,14 +52,24 @@ cat > "$PLIST" <<EOF
   <key>StandardErrorPath</key><string>$LOG</string>
 </dict></plist>
 EOF
-launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
-launchctl bootstrap "gui/$(id -u)" "$PLIST"
+"$DIR/hub" restart || true
 
-sleep 2
-if curl -fsS "http://127.0.0.1:${PORT:-8765}/api/status" >/dev/null; then
-  echo "✓ Running at http://127.0.0.1:${PORT:-8765}"
+echo "→ hub command"
+mkdir -p "$HOME/.local/bin"
+ln -sf "$DIR/hub" "$HOME/.local/bin/hub"
+case ":$PATH:" in
+  *":$HOME/.local/bin:"*) ;;
+  *) echo "  Add ~/.local/bin to your PATH to use 'hub' anywhere." ;;
+esac
+COMPLETION_DIR=""
+for d in /opt/homebrew/share/zsh/site-functions /usr/local/share/zsh/site-functions; do
+  [ -d "$d" ] && [ -w "$d" ] && { COMPLETION_DIR="$d"; break; }
+done
+if [ -n "$COMPLETION_DIR" ]; then
+  ln -sf "$DIR/completions/_hub" "$COMPLETION_DIR/_hub"
+  echo "  zsh completion installed. Open a new terminal tab (or run: exec zsh)."
 else
-  echo "! Not responding yet. Check the log:  tail -f $LOG"
+  echo "  For zsh completion add to ~/.zshrc, before compinit:  fpath=($DIR/completions \$fpath)"
 fi
 
 REAL_PY="$(.venv/bin/python -c 'import os,sys; print(os.path.realpath(sys.executable))')"
@@ -70,7 +83,7 @@ Next steps
    "Operation not permitted", give Full Disk Access to:
      $REAL_PY
    (System Settings → Privacy & Security → Full Disk Access → +), then:
-     launchctl kickstart -k gui/$(id -u)/$LABEL
-Logs:      tail -f $LOG
-Uninstall: launchctl bootout gui/$(id -u)/$LABEL && rm "$PLIST"
+     hub restart
+Control:   hub start | stop | restart | status | logs | open
+Uninstall: hub stop && rm "$PLIST" ~/.local/bin/hub${COMPLETION_DIR:+ "$COMPLETION_DIR/_hub"}
 EOF
