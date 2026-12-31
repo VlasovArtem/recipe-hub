@@ -303,8 +303,9 @@ def recipe_group(body: GroupIn):
 
 @app.get("/api/status")
 def status():
-    first = settings.routing().conversion[0]
-    model = CFG.model if first == "ollama" else settings.label(first)
+    route = settings.routing()
+    first = route.conversion[0]
+    model = route.model_for("ollama") if first == "ollama" else settings.name_label(first, route.model_for(first))
     return {"model": model, "recipes_dir": str(CFG.recipes_dir), "events": list(vault.EVENTS)}
 
 
@@ -329,12 +330,14 @@ def _settings_view() -> dict:
         "effective": {"drafts": route.drafts, "conversion": list(route.conversion),
                       "translation": route.translation, "check": check},
         "check_enabled": route.check_enabled,
+        "models": dict(route.models),
     }
 
 
 class SettingsIn(BaseModel):
     mode: Literal["local", "local_verify", "remote"]
     provider: Literal["claude", "codex", "agy"]
+    models: dict[Literal["ollama", "claude", "codex", "agy"], str] | None = None
 
 
 @app.get("/api/settings")
@@ -352,10 +355,15 @@ async def post_settings(request: Request):
         body = SettingsIn.model_validate(raw)
     except (ValidationError, ValueError, RecursionError):
         raise HTTPException(422, "Send {mode, provider} with a known mode and provider.")
+    for name in (body.models or {}).values():
+        if name.strip() and not settings.valid_model(name.strip()):
+            raise HTTPException(422, "Model names: up to 100 characters of A-Z a-z 0-9 . _ : / - , not starting with -.")
     if body.mode != "local" and not _provider_ready(body.provider):
         raise HTTPException(422, f"{settings.label(body.provider)} is not installed on this machine.")
     try:
-        await run_in_threadpool(settings.save, body.mode, body.provider)
+        await run_in_threadpool(settings.save, body.mode, body.provider, body.models)
+    except ValueError as error:
+        raise HTTPException(422, str(error))
     except OSError as error:
         raise HTTPException(500, f"Could not save the settings: {error}")
     return _settings_view()

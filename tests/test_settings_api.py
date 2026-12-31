@@ -2,6 +2,7 @@
 
 Run:  python -m pytest -q tests/test_settings_api.py
 """
+import json
 import os
 import sys
 import tempfile
@@ -22,7 +23,7 @@ from recipehub import generator, index, llm, server, settings  # noqa: E402
 from recipehub.config import CFG  # noqa: E402
 from tests.auth_helpers import login, signup  # noqa: E402
 
-KEYS = {"mode", "provider", "source", "providers", "effective", "check_enabled"}
+KEYS = {"mode", "provider", "source", "providers", "effective", "check_enabled", "models"}
 EFFECTIVE = {"drafts", "conversion", "translation", "check"}
 
 
@@ -53,8 +54,8 @@ def env(available=True, **cfg):
             index.reset_init_cache()
 
 
-def _post(client, mode, provider):
-    return client.post("/api/settings", json={"mode": mode, "provider": provider})
+def _post(client, mode, provider, **extra):
+    return client.post("/api/settings", json={"mode": mode, "provider": provider, **extra})
 
 
 def test_settings_api_get_and_unavailable_provider():
@@ -128,6 +129,16 @@ def test_settings_api_rejects_bad_bodies():
                     b'{"mode": 1, "provider": "claude"}', b'{"mode": "local", "provider": ["claude"]}',
                     b'{"mode": "cloud", "provider": "claude"}', b'{"mode": "local", "provider": "gpt"}',
                     b'{"mode": null, "provider": null}']
+        for models in ("a" * 101, "-x", "a b", "é", "a;b", "a\\n"):
+            body = {"mode": "remote", "provider": "claude", "models": {"claude": models}}
+            response = client.post("/api/settings", json=body)
+            assert response.status_code == 422, models
+            assert _file().read_text() == before, models
+        for models in ({"claude": 5}, {"gpt": "x"}, []):
+            body = {"mode": "remote", "provider": "claude", "models": models}
+            response = client.post("/api/settings", json=body)
+            assert response.status_code == 422, models
+            assert _file().read_text() == before, models
         for raw in bad_json:
             response = client.post("/api/settings", content=raw, headers=json_header)
             assert response.status_code == 422, raw
@@ -141,6 +152,25 @@ def test_settings_api_rejects_bad_bodies():
         assert response.status_code in (415, 422)
         assert _file().read_text() == before
         assert settings.routing().mode == "local"
+
+
+def test_empty_model_removes_absent_keeps():
+    with env() as client:
+        assert _post(client, "remote", "claude", models={"claude": " opus "}).status_code == 200
+        assert json.loads(_file().read_text()).get("models") == {"claude": "opus"}
+        assert settings.routing().model_for("claude") == "opus"
+        assert client.get("/api/settings").json().get("models") == {"claude": "opus"}
+
+        assert _post(client, "remote", "claude").status_code == 200  # no models field: kept
+        assert json.loads(_file().read_text()).get("models") == {"claude": "opus"}
+        assert client.get("/api/settings").json().get("models") == {"claude": "opus"}
+
+        response = _post(client, "remote", "claude", models={"claude": ""})
+        assert response.status_code == 200
+        assert "claude" not in response.json().get("models", {"claude": 1})
+        assert "claude" not in client.get("/api/settings").json().get("models", {"claude": 1})
+        assert "claude" not in json.loads(_file().read_text()).get("models", {})
+        assert settings.routing().model_for("claude") == CFG.claude_model
 
 
 def test_settings_page_linked():
@@ -180,8 +210,7 @@ def test_status_reports_backend():
         assert client.get("/api/status").json()["model"] == "local-model"
         assert _post(client, "remote", "claude").status_code == 200
         status = client.get("/api/status").json()
-        assert "Claude" in status["model"]
-        assert status["model"] != "local-model"
+        assert status["model"] == f"Claude ({CFG.claude_model})"
         ask = client.get("/api/ask").json()
         assert ask["drafting"] == "Claude"
         assert _post(client, "local", "claude").status_code == 200

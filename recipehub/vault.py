@@ -180,9 +180,15 @@ def scan_once(folder: str | None = None) -> int:
         _lock.release()
 
 
+def _model_text(route: settings.Routing, backend: str) -> str:
+    model = route.model_for(backend)
+    return model if backend == "ollama" else settings.name_label(backend, model)
+
+
 def watch_forever(stop: threading.Event) -> None:
-    first = settings.routing().conversion[0]
-    event(f"Watching {CFG.recipes_dir} with {CFG.model if first == 'ollama' else settings.label(first)}")
+    route = settings.routing()
+    first = route.conversion[0]
+    event(f"Watching {CFG.recipes_dir} with {_model_text(route, first)}")
     while not stop.is_set():
         try:
             scan_once()

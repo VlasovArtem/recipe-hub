@@ -70,11 +70,11 @@ def chat_json(
     for attempt in range(1, retries + 2):
         try:
             if backend == "claude":
-                result = _claude(schema, system, user, temperature, timeout=timeout)
+                result = _claude(schema, system, user, temperature, model=model, timeout=timeout)
             elif backend == "codex":
-                result = _codex(schema, system, user, timeout)
+                result = _codex(schema, system, user, timeout, model=model)
             elif backend == "agy":
-                result = _agy(schema, system, user, timeout)
+                result = _agy(schema, system, user, timeout, model=model)
             else:
                 result = _ollama(schema, system, user, temperature, think, model=model, timeout=timeout)
             return model_cls.model_validate(result)
@@ -110,11 +110,12 @@ def _ollama(schema: dict, system: str, user: str, temperature: float, think: boo
 _CLAUDE_CWD = CFG.state_file.parent / "claude-cwd"
 
 
-def _claude(schema: dict, system: str, user: str, temperature: float, *, timeout: float | None = None) -> dict:
+def _claude(schema: dict, system: str, user: str, temperature: float, *, model: str | None = None,
+            timeout: float | None = None) -> dict:
     _CLAUDE_CWD.mkdir(parents=True, exist_ok=True)
     cmd = [
         CFG.claude_bin, "-p",
-        "--model", CFG.claude_model,
+        "--model", model or CFG.claude_model,
         "--system-prompt", system,
         "--json-schema", json.dumps(schema),
         "--output-format", "json",
@@ -135,7 +136,7 @@ def _claude(schema: dict, system: str, user: str, temperature: float, *, timeout
     return out["structured_output"]
 
 
-def _codex(schema: dict, system: str, user: str, timeout: float | None) -> dict:
+def _codex(schema: dict, system: str, user: str, timeout: float | None, *, model: str | None = None) -> dict:
     def enforce_strict(node):
         if isinstance(node, dict):
             node.pop("default", None)
@@ -160,7 +161,7 @@ def _codex(schema: dict, system: str, user: str, timeout: float | None) -> dict:
         schema_path.write_text(json.dumps(schema), encoding="utf-8")
         cmd = [
             CFG.codex_bin, "exec", "--ephemeral", "--ignore-user-config", "--ignore-rules",
-            "--model", CFG.codex_model, "-c", f"model_reasoning_effort={json.dumps(CFG.codex_reasoning_effort)}",
+            "--model", model or CFG.codex_model, "-c", f"model_reasoning_effort={json.dumps(CFG.codex_reasoning_effort)}",
             "--skip-git-repo-check", "--sandbox", "read-only", "--disable", "shell_tool",
             "-c", 'approval_policy="never"', "-c", 'web_search="disabled"',
             "--output-schema", str(schema_path), "--output-last-message", str(result_path), "-",
@@ -172,7 +173,7 @@ def _codex(schema: dict, system: str, user: str, timeout: float | None) -> dict:
         return json.loads(result_path.read_text(encoding="utf-8"))
 
 
-def _agy(schema: dict, system: str, user: str, timeout: float | None) -> dict:
+def _agy(schema: dict, system: str, user: str, timeout: float | None, *, model: str | None = None) -> dict:
     permissions = {key: [] for key in ("allow", "ask")}
     permissions["deny"] = [f"{action}(*)" for action in (
         "read_file", "write_file", "read_url", "execute_url", "command", "mcp",
@@ -180,7 +181,7 @@ def _agy(schema: dict, system: str, user: str, timeout: float | None) -> dict:
     with TemporaryDirectory(prefix="recipehub-review-") as directory:
         cmd = [
             CFG.agy_bin, "--mode", "plan", "--sandbox", "--disable-slash-commands",
-            "--model", CFG.agy_model,
+            "--model", model or CFG.agy_model,
             "--settings", json.dumps({"toolPermission": "strict", "permissions": permissions}),
             "--input-format", "stream-json", "--output-format", "stream-json",
             "--json-schema", json.dumps(schema),

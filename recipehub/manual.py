@@ -204,7 +204,8 @@ def convert(title: str, servings: int | None, items: list[Ing], text: str, cours
         prompt = user
         for attempt in (1, 2):
             try:
-                ex = chat_json(ManualExtracted, MANUAL_SYSTEM, prompt, temperature=0, backend=backend)
+                ex = chat_json(ManualExtracted, MANUAL_SYSTEM, prompt, temperature=0, backend=backend,
+                               model=route.model_for(backend))
             except LLMError as e:
                 backend_error = e
                 issues = [Issue("LLM", "error", str(e))]
