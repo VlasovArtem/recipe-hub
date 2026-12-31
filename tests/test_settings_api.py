@@ -4,8 +4,10 @@ Run:  python -m pytest -q tests/test_settings_api.py
 """
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -17,11 +19,13 @@ os.environ.update(VAULT_DIR=str(TMP), RECIPES_SUBDIR="Recipes", STATE_DIR=str(TM
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+import httpx  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-from recipehub import generator, index, llm, server, settings  # noqa: E402
+from recipehub import generator, index, llm, model_choices, server, settings  # noqa: E402
 from recipehub.config import CFG  # noqa: E402
 from tests.auth_helpers import login, signup  # noqa: E402
+from tests.test_auth_gate import _keys  # noqa: E402
 
 KEYS = {"mode", "provider", "source", "providers", "effective", "check_enabled", "models"}
 EFFECTIVE = {"drafts", "conversion", "translation", "check"}
@@ -72,7 +76,7 @@ def test_settings_api_get_and_unavailable_provider():
         assert client.get("/api/settings").json() == body
 
         # AC-11: the shape recorded in the migration spec
-        assert set(body) == KEYS
+        assert set(body) == KEYS | {"defaults"}
         assert set(body["effective"]) == EFFECTIVE
         assert isinstance(body["effective"]["check"], list)
         assert {p["id"]: p["available"] for p in body["providers"]} == {
@@ -85,7 +89,7 @@ def test_settings_api_env_source():
         response = client.get("/api/settings")
         assert response.status_code == 200
         body = response.json()
-        assert set(body) == KEYS
+        assert set(body) == KEYS | {"defaults"}
         assert body["source"] == "env" and body["mode"] is None and body["provider"] is None
         assert set(body["effective"]) == EFFECTIVE
         assert body["effective"]["drafts"] == "ollama"
@@ -234,3 +238,90 @@ def test_settings_api_rejects_nonstandard_json_constants():
         assert response.status_code == 422
         assert _file().read_text() == before
 
+
+
+def _cache(name, data):
+    path = TMP / name
+    path.write_text(data if isinstance(data, str) else json.dumps(data))
+    return path
+
+
+def test_models_endpoint_lists_choices():
+    cache = _cache("codex_ok.json", {"models": [{"slug": "gpt-x", "visibility": "list"},
+                                                {"slug": "hidden", "visibility": "hide"}]})
+    with env() as client, patch.object(model_choices, "_agy_lines", return_value="gem-a\tdesc\ngem-b\n"), \
+            patch.object(model_choices, "CODEX_CACHE", cache, create=True), \
+            patch.object(model_choices, "_ollama_tags", return_value=[
+                {"name": "llama3:8b"}, {"name": "nomic-embed-text"}, {"name": "bad name"}]):
+        response = client.get("/api/settings/models")
+        assert response.status_code == 200
+        assert response.json() == {"claude": ["haiku", "sonnet", "opus"], "codex": ["gpt-x"],
+                                   "agy": ["gem-a", "gem-b"], "ollama": ["llama3:8b"]}
+        assert TestClient(server.app).get("/api/settings/models").status_code == 401
+
+
+def test_settings_view_has_saved_and_default():
+    with env():
+        settings.save("remote", "claude", {"claude": "opus"})
+        view = server._settings_view()
+        assert view["models"] == {"claude": "opus"}
+        assert view.get("defaults") == {"ollama": CFG.model, "claude": CFG.claude_model,
+                                    "codex": CFG.codex_model, "agy": CFG.agy_model}
+
+
+def test_models_source_failures():
+    good_cache = _cache("codex_good.json", [{"slug": "gpt-x", "visibility": "list"}])
+    full = {"claude": ["haiku", "sonnet", "opus"], "codex": ["gpt-x"], "agy": ["gem-a"], "ollama": ["llama3"]}
+    release = threading.Event()
+
+    def blocked(*a, **k):
+        release.wait(5)
+        return "gem-a\n"
+
+    def raiser(exc):
+        def fn(*a, **k):
+            raise exc
+        return fn
+
+    ok_agy = lambda *a, **k: "gem-a\n"  # noqa: E731
+    ok_ollama = lambda *a, **k: [{"name": "llama3"}]  # noqa: E731
+    cases = [
+        ("agy", "missing binary", {"agy_bin": "", "agy": None}),
+        ("agy", "oserror", {"agy": raiser(OSError("boom"))}),
+        ("agy", "timeout", {"agy": raiser(subprocess.TimeoutExpired("agy", 10))}),
+        ("agy", "blocks", {"agy": blocked, "limit": 0.05}),
+        ("ollama", "connect", {"ollama": raiser(httpx.ConnectError("down"))}),
+        ("ollama", "wrong shape", {"ollama": lambda *a, **k: "nope"}),
+        ("ollama", "blocks", {"ollama": blocked, "limit": 0.05}),
+        ("codex", "unreadable json", {"cache": "{not json"}),
+        ("codex", "wrong shape", {"cache": json.dumps({"models": "x"})}),
+        ("codex", "missing file", {"cache": None}),
+    ]
+    try:
+        for backend, name, spec in cases:
+            release.clear()
+            cache = good_cache
+            if "cache" in spec:
+                cache = _cache("codex_bad.json", spec["cache"]) if spec["cache"] else TMP / "none.json"
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(CFG, "agy_bin", spec.get("agy_bin", "agy")))
+                stack.enter_context(patch.object(model_choices, "LIMIT", spec.get("limit", 10.0)))
+                stack.enter_context(patch.object(model_choices, "CODEX_CACHE", cache, create=True))
+                if spec.get("agy", ok_agy) is not None:  # None: the real reader must refuse an empty binary
+                    stack.enter_context(patch.object(model_choices, "_agy_lines", spec.get("agy", ok_agy)))
+                stack.enter_context(patch.object(model_choices, "_ollama_tags", spec.get("ollama", ok_ollama)))
+                start = time.monotonic()
+                got = model_choices.choices()
+                took = time.monotonic() - start
+            assert took < 1.5, (backend, name, took)
+            assert got == {**full, backend: []}, (backend, name, got)
+    finally:
+        release.set()
+
+
+def test_model_dropdown_strings_en_ru():
+    js = (ROOT / "recipehub" / "static" / "app.js").read_text()
+    en, ru = _keys(js, "en", "  ru: {"), _keys(js, "ru", None)
+    need = {"set_models", "set_model_default", "set_model_custom", "set_model_ollama"}
+    assert need <= en and need <= ru
+    assert "/api/settings/models" in js[js.index("showSettings"):]
