@@ -66,7 +66,7 @@ def main():
         if not message or len(message) > 4000:
             sys.exit("Enter a recipe request of 1–4000 characters.")
         route = settings.routing()
-        print(f"Drafting with {settings.label(route.drafts)}…", file=sys.stderr, flush=True)
+        print(f"Drafting with {settings.name_label(route.drafts, route.model_for(route.drafts))}…", file=sys.stderr, flush=True)
         try:
             recipe, reviewer = ask(message, lambda stage, model: print(
                 f"Reviewing with {model}…" if stage == "reviewing" else "Looking up nutrition…",

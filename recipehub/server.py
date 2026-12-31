@@ -627,6 +627,10 @@ _requests: dict[str, dict] = {}
 _requests_lock = threading.Lock()
 
 
+def _label(route: settings.Routing, backend: str) -> str:
+    return settings.name_label(backend, route.model_for(backend))
+
+
 def _run_request(request_id: str, message: str | AskIn | GenerateIn, original_recipe: Recipe | None = None,
                  route: settings.Routing | None = None):
     route = route or settings.routing()  # one route for the draft, the pantry call and the check
@@ -711,7 +715,7 @@ def _run_request(request_id: str, message: str | AskIn | GenerateIn, original_re
         with _requests_lock:
             stage = _requests[request_id]["stage"]
         # Pantry drafts (from an idea) run on the ideas backend; the other requests on the drafts backend.
-        drafter = settings.label(route.ideas if isinstance(message, GenerateIn) else route.drafts)
+        drafter = _label(route, route.ideas if isinstance(message, GenerateIn) else route.drafts)
         details = {
             "drafting": f"{drafter} could not draft the recipe."
                         + (" Check that the local model is running and try again."
@@ -735,8 +739,10 @@ def ask_settings():
     route = settings.routing()
     available = generator.reviewers_for(route) if route.check_enabled else {}
     return {"review": route.check_enabled, "reviewers": list(available.values()),
-            "drafting": settings.label(route.drafts), "drafting_local": route.drafts == "ollama",
-            "ideas": settings.label(route.ideas), "ideas_local": route.ideas == "ollama",
+            "drafting": _label(route, route.drafts), "drafting_local": route.drafts == "ollama",
+            "ideas": _label(route, route.ideas), "ideas_local": route.ideas == "ollama",
+            "conversion": _label(route, route.conversion[0]),
+            "translation": settings.name_label(*translations.resolve_backend(None, None, route)),
             "cloud_review": [label for backend, label in available.items() if backend != "ollama"]}
 
 
@@ -767,7 +773,7 @@ def _start_request(message: str | AskIn | GenerateIn, original_recipe: Recipe | 
             del _requests[next(iter(_requests))]
         request_id = uuid4().hex
         drafter = route.ideas if isinstance(message, GenerateIn) else route.drafts
-        _requests[request_id] = {"stage": "drafting", "drafting": settings.label(drafter),
+        _requests[request_id] = {"stage": "drafting", "drafting": _label(route, drafter),
                                  "drafting_local": drafter == "ollama"}
         try:
             threading.Thread(target=_run_request, args=(request_id, message, original_recipe, route), daemon=True).start()
@@ -890,14 +896,15 @@ def add_manual(body: ManualIn):
     bad = [p for p in manual.parse_lines(body.ingredients) if not p.ok]
     if bad or not any(l.strip() for l in body.ingredients):
         raise HTTPException(422, "; ".join(f"{p.line!r}: {p.error}" for p in bad[:5]) or "Add at least one ingredient.")
+    route = settings.routing()
     with _requests_lock:
         if any(job["stage"] not in ("done", "failed") for job in _manual_jobs.values()):
             raise HTTPException(409, "A recipe is already being added. Try again when it finishes.")
         if len(_manual_jobs) >= 8:
             del _manual_jobs[next(iter(_manual_jobs))]
         job_id = uuid4().hex
-        _manual_jobs[job_id] = {"stage": "converting"}
-    threading.Thread(target=_run_manual, args=(job_id, body, settings.routing()), daemon=True).start()
+        _manual_jobs[job_id] = {"stage": "converting", "model": _label(route, route.conversion[0])}
+    threading.Thread(target=_run_manual, args=(job_id, body, route), daemon=True).start()
     return {"id": job_id}
 
 
