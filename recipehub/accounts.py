@@ -63,7 +63,11 @@ def _connect() -> sqlite3.Connection:
             con = sqlite3.connect(path, timeout=10, isolation_level=None)
             try:
                 con.execute("BEGIN IMMEDIATE")
-                if con.execute("PRAGMA user_version").fetchone()[0] == 0:
+                version = con.execute("PRAGMA user_version").fetchone()[0]
+                if version == 0:
+                    if con.execute("SELECT 1 FROM sqlite_master WHERE type IN ('table','index','view','trigger') "
+                                   "AND name NOT LIKE 'sqlite_%' LIMIT 1").fetchone():
+                        raise AccountsUnavailable("unrecognized schema")
                     con.execute("""CREATE TABLE IF NOT EXISTS users (
                         id INTEGER PRIMARY KEY,
                         username TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -105,8 +109,14 @@ def _db():
 
 
 def valid_credentials(username: object, password: object) -> bool:
-    return (isinstance(username, str) and isinstance(password, str)
-            and USERNAME_RE.fullmatch(username) is not None and 8 <= len(password) <= 128)
+    if not (isinstance(username, str) and isinstance(password, str)
+            and USERNAME_RE.fullmatch(username) is not None and 8 <= len(password) <= 128):
+        return False
+    try:
+        password.encode()
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _hash(password: str, salt: bytes, n: int = SCRYPT_N, r: int = SCRYPT_R, p: int = SCRYPT_P) -> bytes:
@@ -117,15 +127,45 @@ _DUMMY_SALT = secrets.token_bytes(16)
 _DUMMY_HASH = _hash("dummy password", _DUMMY_SALT)
 
 
-def create_user(username: str, password: str) -> int:
+def _insert_user(con: sqlite3.Connection, username: str, password: str) -> int:
     salt = secrets.token_bytes(16)
     digest = _hash(password, salt)
+    cur = con.execute(
+        "INSERT INTO users(username, pw_hash, salt, n, r, p, created_at) VALUES (?,?,?,?,?,?,?)",
+        (username, digest, salt, SCRYPT_N, SCRYPT_R, SCRYPT_P, _now()))
+    return int(cur.lastrowid)
+
+
+def _insert_session(con: sqlite3.Connection, user_id: int) -> str:
+    token = secrets.token_urlsafe(32)
+    now = _now()
+    con.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
+    con.execute("INSERT INTO sessions(token_hash, user_id, created_at, expires_at) VALUES (?,?,?,?)",
+                (_token_hash(token), user_id, now, now + SESSION_SECONDS))
+    return token
+
+
+def create_user(username: str, password: str) -> int:
     try:
         with _db() as con:
-            cur = con.execute(
-                "INSERT INTO users(username, pw_hash, salt, n, r, p, created_at) VALUES (?,?,?,?,?,?,?)",
-                (username, digest, salt, SCRYPT_N, SCRYPT_R, SCRYPT_P, _now()))
-            return int(cur.lastrowid)
+            return _insert_user(con, username, password)
+    except sqlite3.IntegrityError:
+        raise UsernameTaken() from None
+
+
+def create_user_with_session(username: str, password: str) -> tuple[int, str]:
+    """Insert the user and the first session in one transaction: a failed session write rolls back signup."""
+    try:
+        with _db() as con:
+            con.execute("BEGIN IMMEDIATE")
+            try:
+                user_id = _insert_user(con, username, password)
+                token = _insert_session(con, user_id)
+                con.execute("COMMIT")
+            except BaseException:
+                con.execute("ROLLBACK")
+                raise
+            return user_id, token
     except sqlite3.IntegrityError:
         raise UsernameTaken() from None
 
@@ -138,7 +178,12 @@ def verify_login(username: object, password: object) -> tuple[int, str] | None:
                 "SELECT id, username, pw_hash, salt, n, r, p FROM users WHERE username = ?",
                 (username,)).fetchone()
     if row is None:
-        _hash(password if isinstance(password, str) else "", _DUMMY_SALT)
+        candidate = password if isinstance(password, str) else ""
+        try:
+            candidate.encode()
+        except UnicodeEncodeError:
+            candidate = ""
+        _hash(candidate, _DUMMY_SALT)
         return None
     candidate = _hash(password, bytes(row[3]), row[4], row[5], row[6])
     if hmac.compare_digest(candidate, bytes(row[2])):
@@ -151,13 +196,8 @@ def _token_hash(token: str) -> str:
 
 
 def create_session(user_id: int) -> str:
-    token = secrets.token_urlsafe(32)
-    now = _now()
     with _db() as con:
-        con.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
-        con.execute("INSERT INTO sessions(token_hash, user_id, created_at, expires_at) VALUES (?,?,?,?)",
-                    (_token_hash(token), user_id, now, now + SESSION_SECONDS))
-    return token
+        return _insert_session(con, user_id)
 
 
 def session_user(token: str | None) -> tuple[int, str] | None:

@@ -291,3 +291,36 @@ def test_db_mode_and_no_recreate():
     response = _client().post("/api/auth/signup", json={"username": "bella", "password": PW})
     assert response.status_code == 500
     assert path.read_bytes() == garbage
+
+
+def test_unencodable_password_rejected():
+    client = _client()
+    for body in ('{"username":"anna","password":"\\ud800aaaaaaa"}', '{"username":"anna","password":"1234567\\ud800"}'):
+        r = client.post("/api/auth/signup", content=body, headers={"content-type": "application/json"})
+        assert r.status_code == 422
+        r = client.post("/api/auth/login", content=body, headers={"content-type": "application/json"})
+        assert r.status_code == 401 and r.json() == {"detail": DETAIL_401}
+    assert _count_users() == 0
+
+
+def test_existing_unrecognized_schema_rejected():
+    path = accounts.db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT)")
+    con.commit()
+    con.close()
+    before = path.read_bytes()
+    with pytest.raises(accounts.AccountsUnavailable):
+        accounts.create_user("anna", PW)
+    assert path.read_bytes() == before
+
+
+def test_signup_session_failure_rolls_back_user():
+    client = _client()
+    with patch.object(accounts, "_token_hash", side_effect=sqlite3.OperationalError("disk full")):
+        r = client.post("/api/auth/signup", json={"username": "anna", "password": PW})
+    assert r.status_code == 500
+    assert _count_users() == 0
+    r = client.post("/api/auth/signup", json={"username": "anna", "password": PW})
+    assert r.status_code == 200

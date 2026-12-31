@@ -357,8 +357,9 @@ async def _credentials(request: Request) -> tuple[object, object]:
     return raw.get("username"), raw.get("password")
 
 
-async def _start_session(request: Request, user_id: int, username: str) -> JSONResponse:
-    token = await run_in_threadpool(accounts.create_session, user_id)
+async def _start_session(request: Request, user_id: int, username: str, token: str | None = None) -> JSONResponse:
+    if token is None:
+        token = await run_in_threadpool(accounts.create_session, user_id)
     response = JSONResponse({"username": username})
     _set_session_cookie(response, token, request)
     return response
@@ -370,8 +371,8 @@ async def auth_signup(request: Request):
     if not accounts.valid_credentials(username, password):
         return JSONResponse({"detail": _DETAIL_SIGNUP}, status_code=422)
     try:
-        user_id = await run_in_threadpool(accounts.create_user, username, password)
-        return await _start_session(request, user_id, username)
+        user_id, token = await run_in_threadpool(accounts.create_user_with_session, username, password)
+        return await _start_session(request, user_id, username, token)
     except accounts.UsernameTaken:
         return JSONResponse({"detail": "Username is taken."}, status_code=409)
     except accounts.AccountsUnavailable:
