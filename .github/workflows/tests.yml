@@ -1,0 +1,38 @@
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt pytest
+      - name: Run tests
+        shell: bash
+        run: |
+          SCRIPT_STYLE="tests/test_nutrition.py tests/test_translation_e2e.py"
+          fail=0
+          for f in tests/test_*.py; do
+            echo "::group::$f"
+            if [[ " $SCRIPT_STYLE " == *" $f "* ]]; then
+              python "$f"
+            else
+              python -m pytest -q "$f"
+            fi
+            rc=$?
+            echo "::endgroup::"
+            if [ "$rc" -ne 0 ]; then
+              fail=1
+              echo "FAILED: $f"
+            fi
+          done
+          exit $fail
