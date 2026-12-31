@@ -10,7 +10,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from . import feedback, units, vault
+from . import feedback, settings, units, vault
 from .config import CFG
 from .markdown_io import render
 from .pipeline import build_recipe, calculate_nutrition
@@ -218,11 +218,11 @@ def _final_extract(draft: Draft) -> Extracted:
     )
 
 
-def _background_translate(recipe: Recipe, target_lang: str) -> None:
+def _background_translate(recipe: Recipe, target_lang: str, route: settings.Routing | None = None) -> None:
     try:
         from . import translations
 
-        translations.translate_and_save(recipe, target_lang=target_lang)
+        translations.translate_and_save(recipe, target_lang=target_lang, route=route or settings.routing())
     except Exception:
         log.exception("Background translation failed for %s", recipe.path)
 
@@ -230,6 +230,7 @@ def _background_translate(recipe: Recipe, target_lang: str) -> None:
 def approve(draft_id: str, revision: int, learn: bool = False) -> dict:
     draft, path = get(draft_id)
     if path is None:
+        route = settings.routing()  # one route for everything this approval translates
         _check_open(draft, path, revision)
         if draft.pending():
             raise Conflict("Resolve the review suggestions before approving the recipe.")
@@ -243,7 +244,7 @@ def approve(draft_id: str, revision: int, learn: bool = False) -> dict:
             from . import translations
 
             ru_recipe = final.model_copy(deep=True)
-            en_data = translations.translate_recipe(final, target_lang="en")
+            en_data = translations.translate_recipe(final, target_lang="en", route=route)
             to_save = translations.apply_translation(final, en_data)
         else:
             to_save = final
@@ -271,7 +272,7 @@ def approve(draft_id: str, revision: int, learn: bool = False) -> dict:
                 final_with_path = to_save.model_copy(update={"path": path})
                 threading.Thread(
                     target=_background_translate,
-                    args=(final_with_path, "ru"),
+                    args=(final_with_path, "ru", route),
                     daemon=True,
                 ).start()
     result = {"path": path}

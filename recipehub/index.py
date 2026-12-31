@@ -673,3 +673,30 @@ def set_conversion_state(path: str, value: dict | None) -> None:
                     time.time(),
                 ),
             )
+
+
+def record_failed_conversion(path: str, digest: str, error: str) -> int:
+    """Count one more failure for this note text in a single write transaction; returns the new count.
+
+    Serializes with clear_failed_conversions: a reset that lands first makes the count restart at 1.
+    """
+    with _db(write=True) as con:
+        row = con.execute("SELECT content_hash, fails FROM conversion_state WHERE path = ?", (path,)).fetchone()
+        fails = row["fails"] + 1 if row is not None and row["content_hash"] == digest else 1
+        con.execute(
+            """
+            INSERT INTO conversion_state (path, content_hash, status, fails, error, updated_at)
+            VALUES (?, ?, 'failed', ?, ?, ?)
+            ON CONFLICT(path) DO UPDATE SET
+                content_hash=excluded.content_hash, status=excluded.status, fails=excluded.fails,
+                error=excluded.error, updated_at=excluded.updated_at
+            """,
+            (path, digest, fails, str(error)[:300], time.time()),
+        )
+    return fails
+
+
+def clear_failed_conversions() -> None:
+    """Make notes whose conversion failed eligible again (after the settings change)."""
+    with _db(write=True) as con:
+        con.execute("DELETE FROM conversion_state WHERE status = 'failed'")

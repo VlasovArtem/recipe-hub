@@ -13,6 +13,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
+from . import settings
 from .config import CFG
 from .llm import LLMError, chat_json
 from .schema import Ing, IngGroup, Recipe
@@ -422,17 +423,33 @@ def _validate_and_assemble(
     }
 
 
+def resolve_backend(backend: str | None, model: str | None, route: settings.Routing | None = None) -> tuple[str, str | None]:
+    """An explicit backend wins. Otherwise the route decides; in a saved mode TRANSLATE_MODEL belongs to
+    the backend `.env` names, so it only applies when that is the routed one."""
+    route = route or settings.routing()
+    effective = backend or route.translation
+    # In env mode (or with an explicit --model) nothing to check; in a saved mode TRANSLATE_MODEL only
+    # applies to the backend `.env` names, whether the backend was routed or passed explicitly.
+    if model is None and (route.source == "env" or CFG.translate_backend == effective):
+        model = CFG.translate_model or None
+    return effective, model
+
+
 def translate_recipe(
     recipe: Recipe,
     target_lang: str = "ru",
     *,
     backend: str | None = None,
     model: str | None = None,
+    route: settings.Routing | None = None,
 ) -> dict:
     """Translate a single recipe, pre-resolving known glossary terms and validating 1:1 lengths."""
+    used_backend, used_model = resolve_backend(backend, model, route)
+    return _translate_one(recipe, target_lang, used_backend, used_model)
+
+
+def _translate_one(recipe: Recipe, target_lang: str, used_backend: str, used_model: str | None) -> dict:
     prep = _prepare_recipe_payload(recipe, target_lang)
-    used_backend = backend or CFG.translate_backend
-    used_model = model or (CFG.translate_model or None)
     system = _system_prompt(target_lang, is_batch=False)
     user = json.dumps(prep["llm_input"], ensure_ascii=False)
 
@@ -461,19 +478,19 @@ def translate_batch(
     backend: str | None = None,
     model: str | None = None,
     batch_size: int = 5,
+    route: settings.Routing | None = None,
 ) -> list[tuple[Recipe, dict]]:
     """Translate recipes in batches, falling back to single-recipe translation on batch failure."""
     if not recipes:
         return []
-    used_backend = backend or CFG.translate_backend
-    used_model = model or (CFG.translate_model or None)
+    used_backend, used_model = resolve_backend(backend, model, route)
     system = _system_prompt(target_lang, is_batch=True)
     results: list[tuple[Recipe, dict]] = []
 
     for start in range(0, len(recipes), max(1, batch_size)):
         chunk = recipes[start : start + max(1, batch_size)]
         if len(chunk) == 1:
-            results.append((chunk[0], translate_recipe(chunk[0], target_lang, backend=used_backend, model=used_model)))
+            results.append((chunk[0], _translate_one(chunk[0], target_lang, used_backend, used_model)))
             continue
 
         preps = [_prepare_recipe_payload(r, target_lang) for r in chunk]
@@ -498,7 +515,7 @@ def translate_batch(
         except (LLMError, ValueError) as e:
             log.warning("Batch translation failed (%s); falling back to single-recipe mode", e)
             for r in chunk:
-                results.append((r, translate_recipe(r, target_lang, backend=used_backend, model=used_model)))
+                results.append((r, _translate_one(r, target_lang, used_backend, used_model)))
 
     return results
 
@@ -692,9 +709,10 @@ def translate_and_save(
     *,
     backend: str | None = None,
     model: str | None = None,
+    route: settings.Routing | None = None,
 ) -> dict:
     """Translate a recipe and persist it in recipe-translations.db."""
-    data = translate_recipe(recipe, target_lang, backend=backend, model=model)
+    data = translate_recipe(recipe, target_lang, backend=backend, model=model, route=route)
     save_translation(recipe.path, target_lang, source_hash(recipe), data)
     return data
 

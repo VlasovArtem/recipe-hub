@@ -16,11 +16,12 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import translations, vault
+from . import settings, translations, vault
 from .config import CFG
 from .llm import LLMError, chat_json
 from .markdown_io import render
 from .pipeline import ConversionRejected, _lang, build_recipe, estimate_nutrition
+from .settings import Routing
 from .schema import Converted, Ing, IngGroup, ManualExtracted, RawIngredient, Recipe
 from .units import MASS_G, VOLUME_ML, finalize, fmt, norm_unit
 from .validate import Issue, errors, validate_text
@@ -192,18 +193,21 @@ def _check(ex: ManualExtracted, items: list[Ing], text: str, servings: int | Non
     return r, validate_text(render(r), original=text, step_quotes=ex.step_sources)
 
 
-def convert(title: str, servings: int | None, items: list[Ing], text: str, course: str) -> Recipe:
+def convert(title: str, servings: int | None, items: list[Ing], text: str, course: str,
+            route: Routing | None = None) -> Recipe:
     user = (f"{_lang()}\nCourse folder: {course or 'none'}\n\n"
             "--- RECIPE START ---\n" + text + "\n--- RECIPE END ---")
-    backends = list(dict.fromkeys(b for b in (CFG.llm_backend, CFG.convert_fallback) if b))
+    route = route or settings.routing()
     issues: list[Issue] = []
-    for backend in backends:
+    backend_error: LLMError | None = None
+    for backend in route.conversion:
         prompt = user
         for attempt in (1, 2):
             try:
                 ex = chat_json(ManualExtracted, MANUAL_SYSTEM, prompt, temperature=0, backend=backend)
             except LLMError as e:
-                issues = [Issue("LLM", "error", f"{backend}: {e}")]
+                backend_error = e
+                issues = [Issue("LLM", "error", str(e))]
                 break
             r, issues = _check(ex, items, text, servings)
             if not errors(issues):
@@ -214,6 +218,8 @@ def convert(title: str, servings: int | None, items: list[Ing], text: str, cours
             log.warning("%s: %s attempt %d failed: %s", title, backend, attempt, "; ".join(str(i) for i in errors(issues)))
             prompt = (user + "\n\nYour previous answer broke these rules. Fix exactly these and change nothing else:\n"
                       + "\n".join(f"- {i.message}" for i in errors(issues)))
+    if backend_error is not None:
+        raise backend_error  # a backend failure is not a verdict on the text
     raise ConversionRejected(issues)
 
 
@@ -244,8 +250,9 @@ def list_courses() -> list[str]:
 
 
 def add_recipe(title: str, course: str, lines: list[str], method: str, notes: str, servings: int | None,
-               stage=lambda name: None) -> str:
+               stage=lambda name: None, route: Routing | None = None) -> str:
     """Convert and save; the typed text goes to the originals folder first. Returns the new note's path."""
+    route = route or settings.routing()
     title = title.strip()
     if not title or len(title) > 120:
         raise ValueError("Give the recipe a title of up to 120 characters.")
@@ -263,12 +270,12 @@ def add_recipe(title: str, course: str, lines: list[str], method: str, notes: st
     items = [p.ing for p in parsed]
     text = original_text(title, servings, [p.line for p in parsed], method, notes)
     stage("converting")
-    recipe = convert(title, servings, items, text, course)
+    recipe = convert(title, servings, items, text, course, route)
     if not recipe.group and course:
         recipe.group = course.split("/")[0]
     stage("saving")
     try:
-        recipe.nutrition = estimate_nutrition(recipe)
+        recipe.nutrition = estimate_nutrition(recipe, route)
     except LLMError as e:
         log.warning("Nutrition for %s failed: %s", title, e)
     recipe.converted = dt.date.today().isoformat()
@@ -291,7 +298,7 @@ def add_recipe(title: str, course: str, lines: list[str], method: str, notes: st
         saved = vault.load_recipe(vault.resolve(key))
         try:
             if saved:
-                translations.translate_and_save(saved, "ru")
+                translations.translate_and_save(saved, "ru", route=route)
         except Exception as e:  # noqa: BLE001 - the recipe is saved; translation can be run later
             log.warning("Auto-translation failed for %s: %s", key, e)
     vault.event(f"Added “{key}” by hand")

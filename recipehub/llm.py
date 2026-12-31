@@ -22,6 +22,26 @@ class LLMError(RuntimeError):
     pass
 
 
+_LABELS = {"ollama": "Ollama", "claude": "Claude", "codex": "Codex", "agy": "Antigravity"}
+
+
+def _reason(error: Exception) -> str:
+    """A short reason without the command line (it holds the prompt)."""
+    if isinstance(error, subprocess.TimeoutExpired):
+        return f"timed out after {error.timeout:g}s"
+    if isinstance(error, subprocess.SubprocessError):
+        return "the command failed"
+    return str(error)
+
+
+def _named(backend: str, error: Exception | None) -> str:
+    label = _LABELS[backend]
+    reason = _reason(error).strip() if error is not None else "failed"
+    if reason.lower().startswith(label.lower()):
+        reason = reason[len(label):].lstrip(": ").strip() or "failed"
+    return f"{label}: {reason[:300]}"
+
+
 def _inline_refs(schema: dict) -> dict:
     schema = copy.deepcopy(schema)
     defs = schema.pop("$defs", {})
@@ -40,11 +60,12 @@ def _inline_refs(schema: dict) -> dict:
 
 def chat_json(
     model_cls: type[T], system: str, user: str, temperature: float = 0.2, retries: int = 2,
-    *, backend: str | None = None, think: bool | None = None, model: str | None = None,
+    *, backend: str, think: bool | None = None, model: str | None = None,
     timeout: float | None = None,
 ) -> T:
     schema = _inline_refs(model_cls.model_json_schema())
-    backend = backend or CFG.llm_backend
+    if backend not in _LABELS:
+        raise ValueError(f"Unknown model backend: {backend!r}")
     last_error: Exception | None = None
     for attempt in range(1, retries + 2):
         try:
@@ -59,8 +80,8 @@ def chat_json(
             return model_cls.model_validate(result)
         except (LLMError, httpx.HTTPError, KeyError, ValidationError, ValueError, OSError, subprocess.SubprocessError) as e:
             last_error = e
-            log.warning("LLM attempt %d failed: %s", attempt, str(e)[:300])
-    raise LLMError(f"Model call failed: {last_error}")
+            log.warning("LLM attempt %d failed (%s): %s", attempt, backend, _reason(e)[:300])
+    raise LLMError(_named(backend, last_error))
 
 
 def _ollama(schema: dict, system: str, user: str, temperature: float, think: bool | None = None,

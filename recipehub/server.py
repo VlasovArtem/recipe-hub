@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, StringConstraints
 
-from . import drafts, generator, index as recipe_index, manual, translations, vault
+from . import drafts, generator, index as recipe_index, manual, settings, translations, vault
 from .config import CFG
 from .llm import LLMError
 from .pipeline import ConversionRejected, build_recipe
@@ -230,8 +230,9 @@ async def recipe_translate(body: TranslateIn):
     if not r:
         raise HTTPException(404, "not found or not converted yet")
     norm_lang = (body.lang or "ru").strip().lower()
+    route = settings.routing()
     try:
-        tr_data = await run_in_threadpool(translations.translate_and_save, r, norm_lang)
+        tr_data = await run_in_threadpool(translations.translate_and_save, r, norm_lang, route=route)
     except (LLMError, ValueError) as e:
         raise HTTPException(502, str(e))
     canon_group = r.group
@@ -325,7 +326,9 @@ _requests: dict[str, dict] = {}
 _requests_lock = threading.Lock()
 
 
-def _run_request(request_id: str, message: str | AskIn | GenerateIn, original_recipe: Recipe | None = None):
+def _run_request(request_id: str, message: str | AskIn | GenerateIn, original_recipe: Recipe | None = None,
+                 route: settings.Routing | None = None):
+    route = route or settings.routing()  # one route for the draft, the pantry call and the check
     def update(**values):
         with _requests_lock:
             _requests[request_id].update(values)
@@ -334,7 +337,7 @@ def _run_request(request_id: str, message: str | AskIn | GenerateIn, original_re
         if isinstance(message, ImproveIn) and original_recipe is not None:
             lang = generator.detect_language(" ".join([original_recipe.title, original_recipe.description, *original_recipe.steps]))
             prompt = generator.improvement_prompt(original_recipe, message.message, language=lang)
-            raw = generator.draft_improvement(prompt)
+            raw = generator.draft_improvement(prompt, route)
             draft = drafts.Draft(
                 id=request_id, request=message.message, original_raw=raw,
                 original=original_recipe,
@@ -343,7 +346,7 @@ def _run_request(request_id: str, message: str | AskIn | GenerateIn, original_re
             )
             try:
                 corrected, draft.reviewer, draft.review_notes = generator.review_draft(
-                    raw, prompt, lambda stage, model: update(stage=stage, reviewer=model),
+                    raw, prompt, lambda stage, model: update(stage=stage, reviewer=model), route,
                 )
             except LLMError as error:
                 draft.review_error = str(error)
@@ -364,13 +367,13 @@ def _run_request(request_id: str, message: str | AskIn | GenerateIn, original_re
             lang = (req_lang if req_lang in ("en", "ru") else None) or generator.detect_language(request_text)
             request = request_text
             prompt = generator.request_prompt(request_text, language=lang)
-            raw = generator.draft_recipe(request_text, language=lang)
+            raw = generator.draft_recipe(request_text, language=lang, route=route)
         else:
             req_lang = message.language
             detect_src = f"{message.idea.title} {message.wishes}".strip()
             lang = (req_lang if req_lang in ("en", "ru") else None) or generator.detect_language(detect_src)
             prompt, raw = generator.pantry_draft(
-                _clean(message.items), message.idea, message.servings, message.wishes, language=lang
+                _clean(message.items), message.idea, message.servings, message.wishes, language=lang, route=route
             )
             request = prompt
         original = raw.model_copy(deep=True)
@@ -387,7 +390,7 @@ def _run_request(request_id: str, message: str | AskIn | GenerateIn, original_re
         )
         try:
             corrected, draft.reviewer, draft.review_notes = generator.review_draft(
-                raw, prompt, lambda stage, model: update(stage=stage, reviewer=model),
+                raw, prompt, lambda stage, model: update(stage=stage, reviewer=model), route,
             )
             if draft.reviewer and corrected.is_recipe:
                 draft.suggested = build_recipe(corrected, source="generated", include_nutrition=False)
@@ -402,16 +405,20 @@ def _run_request(request_id: str, message: str | AskIn | GenerateIn, original_re
         logging.getLogger(__name__).warning("Recipe request failed: %s", error)
         with _requests_lock:
             stage = _requests[request_id]["stage"]
+        # Pantry drafts (from an idea) run on the ideas backend; the other requests on the drafts backend.
+        drafter = settings.label(route.ideas if isinstance(message, GenerateIn) else route.drafts)
         details = {
-            "drafting": "Ollama could not draft the recipe. Check that the local model is running and try again.",
+            "drafting": f"{drafter} could not draft the recipe."
+                        + (" Check that the local model is running and try again."
+                         if (route.ideas if isinstance(message, GenerateIn) else route.drafts) == "ollama" else ""),
             "reviewing": "Recipe review failed.",
             "validating": "Recipe validation failed.",
             "nutrition": "Recipe nutrition lookup failed.",
         }
         message = str(error)
-        prefix = "Model call failed: "
-        if message.startswith(prefix):
-            message = f"{details[stage]} {message.removeprefix(prefix)[:300]}"
+        # A failed model call starts with the backend's name; other errors already say what is wrong.
+        if any(message.startswith(f"{settings.label(b)}:") for b in ("ollama", *settings.PROVIDERS)):
+            message = f"{details.get(stage, 'Recipe generation failed.')} {message[:300]}"
         update(stage="failed", error=message)
     except Exception:
         logging.getLogger(__name__).exception("Recipe request failed")
@@ -420,8 +427,9 @@ def _run_request(request_id: str, message: str | AskIn | GenerateIn, original_re
 
 @app.get("/api/ask")
 def ask_settings():
-    available = generator.reviewers() if CFG.recipe_review else {}
-    return {"review": CFG.recipe_review, "reviewers": list(available.values()),
+    route = settings.routing()
+    available = generator.reviewers_for(route) if route.check_enabled else {}
+    return {"review": route.check_enabled, "reviewers": list(available.values()),
             "cloud_review": [label for backend, label in available.items() if backend != "ollama"]}
 
 
@@ -444,6 +452,7 @@ def improve_recipe(body: ImproveIn):
 
 
 def _start_request(message: str | AskIn | GenerateIn, original_recipe: Recipe | None = None):
+    route = settings.routing()
     with _requests_lock:
         if any(job["stage"] not in ("done", "failed") for job in _requests.values()):
             raise HTTPException(409, "A recipe request is already running. Try again when it finishes.")
@@ -452,7 +461,7 @@ def _start_request(message: str | AskIn | GenerateIn, original_recipe: Recipe | 
         request_id = uuid4().hex
         _requests[request_id] = {"stage": "drafting"}
         try:
-            threading.Thread(target=_run_request, args=(request_id, message, original_recipe), daemon=True).start()
+            threading.Thread(target=_run_request, args=(request_id, message, original_recipe, route), daemon=True).start()
         except RuntimeError:
             del _requests[request_id]
             raise
@@ -490,6 +499,8 @@ def _draft_action(action):
         raise HTTPException(404, str(error)) from error
     except drafts.Conflict as error:
         raise HTTPException(409, str(error)) from error
+    except LLMError as error:  # e.g. the provider failed while translating a Russian draft on approval
+        raise HTTPException(502, str(error)) from error
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
 
@@ -540,14 +551,14 @@ def parse_ingredients(body: IngredientsIn):
     return {"items": [p.public() for p in manual.parse_lines(lines)]}
 
 
-def _run_manual(job_id: str, body: ManualIn):
+def _run_manual(job_id: str, body: ManualIn, route: settings.Routing):
     def update(**values):
         with _requests_lock:
             _manual_jobs[job_id].update(values)
 
     try:
         path = manual.add_recipe(body.title, body.course, body.ingredients, body.method, body.notes, body.servings,
-                                 stage=lambda name: update(stage=name))
+                                 stage=lambda name: update(stage=name), route=route)
         update(stage="done", path=path)
     except ConversionRejected as error:
         update(stage="failed", error="The recipe broke the note format: " + "; ".join(i.message for i in errors(error.issues))[:500])
@@ -577,7 +588,7 @@ def add_manual(body: ManualIn):
             del _manual_jobs[next(iter(_manual_jobs))]
         job_id = uuid4().hex
         _manual_jobs[job_id] = {"stage": "converting"}
-    threading.Thread(target=_run_manual, args=(job_id, body), daemon=True).start()
+    threading.Thread(target=_run_manual, args=(job_id, body, settings.routing()), daemon=True).start()
     return {"id": job_id}
 
 
@@ -600,9 +611,10 @@ async def ideas(body: IdeasIn):
     items = _clean(body.items)
     if not items:
         raise HTTPException(400, "list is empty")
+    route = settings.routing()
     try:
         return {"ideas": await run_in_threadpool(
-            generator.ideas, items, body.servings, body.max_minutes, body.wishes, language=body.language
+            generator.ideas, items, body.servings, body.max_minutes, body.wishes, language=body.language, route=route
         )}
     except LLMError as e:
         raise HTTPException(502, str(e))
@@ -610,9 +622,11 @@ async def ideas(body: IdeasIn):
 
 @app.post("/api/generate")
 async def generate(body: GenerateIn):
+    route = settings.routing()
     try:
         return await run_in_threadpool(
-            generator.generate, _clean(body.items), body.idea, body.servings, body.wishes, language=body.language
+            generator.generate, _clean(body.items), body.idea, body.servings, body.wishes,
+            language=body.language, route=route
         )
     except LLMError as e:
         raise HTTPException(502, str(e))
