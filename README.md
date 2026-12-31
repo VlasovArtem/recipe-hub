@@ -29,6 +29,16 @@ Next, open `https://<mac-name>.<tailnet>.ts.net` in Safari, tap Share and choose
 
 You need HTTPS from `tailscale serve` for the screen-awake feature. Plain `http://100.x.y.z:8765` won't work for it.
 
+## Login
+
+The login page offers sign-up and log-in. Sign-up is open to anyone who can reach the page, so keep the
+server on your tailnet. Every page and API route needs a login, except the login page itself, its static
+files and `/api/health` (which returns only `{"status":"ok"}`). Accounts and sessions are stored in
+`~/.recipehub/users.db`; passwords are kept only as scrypt hashes, and a session lasts 90 days.
+There is no password reset. The plain-HTTP LAN bind (`HOST=0.0.0.0`) sends passwords unencrypted;
+use Tailscale Serve (HTTPS) for anything beyond a trusted network. The CLI (`python -m recipehub …`)
+works without an account.
+
 ## Add a recipe by hand
 
 Open **Add a recipe** from the menu. Enter a title, pick the course folder, then add ingredients either as a pasted list (one per line) or one at a time. The line format is `amount unit name (note)`, for example `150 g All-Purpose Flour (optionally gluten-free)`; use `to taste Salt` for seasoning and `pcs` for whole items. A line that does not match is refused with the reason. Ingredients are converted to metric in code. The model only corrects spelling and grammar and splits the method into steps.
@@ -123,8 +133,7 @@ Saved settings are stored in `STATE_DIR/settings.json` and override the backend 
 (`LLM_BACKEND`, `CONVERT_FALLBACK`, `TRANSLATE_BACKEND`, `RECIPE_REVIEW_BACKENDS`) until you delete that file.
 They apply to the next task without a restart. If the selected provider fails on an answer the task needs,
 the task fails with an error naming it; it never switches to another provider. A failed optional check (the
-recipe review) leaves the draft usable and shows the error instead. The app has no login: anyone who can open the page can change
-the settings, so keep it on your tailnet.
+recipe review) leaves the draft usable and shows the error instead. Changing the settings needs a login (see below).
 
 **Fastest: Claude Haiku through Claude Code.** If the `claude` CLI is installed and signed in, set
 `LLM_BACKEND=claude`, `CLAUDE_MODEL=haiku` and `WORKERS=4` in `.env`. A note takes about 10 s instead of

@@ -27,7 +27,7 @@ EOF
 }
 
 loaded() { launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; }
-answering() { curl -fsS -o /dev/null --max-time 2 "$URL/api/status" 2>/dev/null; }
+answering() { curl -fsS -o /dev/null --max-time 2 "$URL/api/health" 2>/dev/null; }
 pid() { launchctl print "$DOMAIN/$LABEL" 2>/dev/null | awk '$1 == "pid" { print $3; exit }'; }
 
 wait_until() { # wait_until <condition> <tries of 0.2s>
