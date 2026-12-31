@@ -68,11 +68,19 @@ def _valid(mode, provider) -> bool:
     return isinstance(mode, str) and isinstance(provider, str) and mode in MODES and provider in PROVIDERS
 
 
-def load() -> dict | None:
-    """The saved {mode, provider}, or None when the file is missing, unreadable or invalid."""
+def load(strict: bool = False) -> dict | None:
+    """The saved {mode, provider}, or None when the file is missing, unreadable or invalid.
+
+    With `strict`, a read error other than a missing file propagates (used by `save`)."""
     try:
         data = json.loads(_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError, RecursionError):  # deeply nested JSON raises RecursionError
+    except FileNotFoundError:
+        return None
+    except OSError:
+        if strict:
+            raise
+        return None
+    except (ValueError, RecursionError):  # deeply nested JSON raises RecursionError
         return None
     if not isinstance(data, dict) or not _valid(data.get("mode"), data.get("provider")):
         return None
@@ -101,7 +109,7 @@ def save(mode: str, provider: str, models: dict | None = None) -> None:
     directory = target.parent
     directory.mkdir(parents=True, exist_ok=True)
     with _save_lock:
-        merged = dict((load() or {}).get("models", {}))
+        merged = dict((load(strict=True) or {}).get("models", {}))
         for key, value in changes.items():
             if value:
                 merged[key] = value

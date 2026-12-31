@@ -542,12 +542,13 @@ def test_interleaved_saves_keep_both():
         barrier = threading.Barrier(2, timeout=0.5)
         original = settings.load
 
-        def load():
+        def load(*args, **kwargs):
+            snapshot = original(*args, **kwargs)  # read first, so both unlocked writers merge from the same state
             try:
                 barrier.wait()
             except threading.BrokenBarrierError:
                 pass  # the lock serialised the saves: the other thread never arrives
-            return original()
+            return snapshot
 
         errors = []
 
@@ -565,6 +566,27 @@ def test_interleaved_saves_keep_both():
                 thread.join(timeout=10)
         assert not errors, errors
         assert _saved_models() == {"claude": "m", "codex": "m"}
+
+
+def test_save_does_not_erase_models_when_read_fails():
+    with sandbox():
+        settings.save("remote", "claude", models={"claude": "opus"})
+        before = _settings_file().read_bytes()
+        real = type(_settings_file()).read_text
+
+        def broken(self, *args, **kwargs):
+            if self == _settings_file():
+                raise PermissionError("denied")
+            return real(self, *args, **kwargs)
+
+        with patch.object(type(_settings_file()), "read_text", broken):
+            try:
+                settings.save("remote", "codex")
+            except OSError:
+                pass
+            else:
+                raise AssertionError("save should propagate the read error")
+        assert _settings_file().read_bytes() == before
 
 
 def test_rejected_check_model_named():
