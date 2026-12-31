@@ -110,6 +110,8 @@ const I18N = {
     logging_out: 'Logging out…',
     logout_failed: 'Could not log out. Check your connection and retry.',
     fav_failed: 'Could not save the favorite.',
+    fav_add: 'Add to favorites',
+    fav_remove: 'Remove from favorites',
     favorites_import_failed: 'Could not import your saved favorites. They stay on this device.',
     retry: 'Retry',
     convert_notes: 'Convert new notes now',
@@ -219,6 +221,8 @@ const I18N = {
     logging_out: 'Выход…',
     logout_failed: 'Не удалось выйти. Проверьте соединение и повторите.',
     fav_failed: 'Не удалось сохранить избранное.',
+    fav_add: 'Добавить в избранное',
+    fav_remove: 'Убрать из избранного',
     favorites_import_failed: 'Не удалось импортировать избранное с этого устройства. Оно останется здесь.',
     retry: 'Повторить',
     convert_notes: 'Конвертировать заметки',
@@ -270,10 +274,10 @@ function t(key, ...args) {
 }
 
 const session = { user: null, epoch: 0 };
-const favs = { set: new Set(), queue: [], busy: false, redraw: () => {} };
+const favs = { set: new Set(), confirmed: new Set(), queue: [], busy: false, redraw: () => {} };
 function endSession() {
   session.epoch++; session.user = null;
-  favs.set = new Set(); favs.queue = []; favs.busy = false; favs.redraw = () => {};
+  favs.set = new Set(); favs.confirmed = new Set(); favs.queue = []; favs.busy = false; favs.redraw = () => {};
 }
 
 async function api(path, body) {
@@ -917,6 +921,7 @@ function renderRecipe(r, { key = null, actions = '' } = {}) {
         ${sourceHtml(r)}
       </div>
     </div>`;
+  bindFavBtn('#recipe-fav', r.path);
   bindTranslationBanner(r);
 
   function updateAmounts() {
@@ -1141,57 +1146,93 @@ function flash(msg) {
   setTimeout(() => el.remove(), 5000);
 }
 
+const favPath = p => (p === '/pizza/dough' || p === 'pizza/dough') ? PIZZA_DOUGH_PATH : p;
+let localClaimBlocked = false;
+
+// Visible stars = server-confirmed set + every change still waiting in the queue.
+function favView() {
+  const s = new Set(favs.confirmed);
+  for (const it of favs.queue) {
+    if (it.kind !== 'toggle' || it.ep !== session.epoch) continue;
+    if (it.on) s.add(it.path); else s.delete(it.path);
+  }
+  favs.set = s;
+}
+
+// Only a removal by the account that owns the pending local favorites may touch them.
 function dropLocalFav(path) {
+  const owner = store.get('rh:favs-owner', null);
+  if (owner && owner !== session.user) return;
   const local = store.get('rh:favs', []);
   if (!Array.isArray(local)) return;
-  const rest = local.filter(p => currentRecipePath(p) !== path);
+  const rest = local.filter(p => favPath(p) !== path);
   if (rest.length !== local.length) store.set('rh:favs', rest);
 }
 
+// Returns the server's list after a successful import, otherwise null.
 async function importLocalFavs() {
   const local = store.get('rh:favs', []);
   const owner = store.get('rh:favs-owner', null);
   const user = session.user;
-  if (!Array.isArray(local) || !local.length || !user || (owner && owner !== user)) return;
+  if (!Array.isArray(local) || !local.length || !user || (owner && owner !== user) || localClaimBlocked) return null;
   store.set('rh:favs-owner', user);
+  let claimed = null;
+  try { claimed = JSON.parse(localStorage.getItem('rh:favs-owner')); } catch { /* unreadable */ }
+  if (claimed !== user) {
+    localClaimBlocked = true; // no other account may receive these until the page reloads
+    flash(t('favorites_import_failed'));
+    return null;
+  }
   try {
     const data = await api('/api/favorites/import', { paths: local });
     localStorage.removeItem('rh:favs');
     localStorage.removeItem('rh:favs-owner');
-    favs.set = new Set(data.paths);
+    return data.paths;
   } catch (e) {
     flash(t('favorites_import_failed'));
+    return null;
   }
 }
 
 async function loadFavs() {
   try {
     const data = await api('/api/favorites');
-    favs.set = new Set(data.paths);
+    favs.confirmed = new Set(data.paths);
   } catch (e) {
-    favs.set = new Set();
+    favs.confirmed = new Set();
   }
-  importLocalFavs().then(() => favs.redraw(), () => {});
+  favView();
+  favs.queue.push({ kind: 'import', ep: session.epoch });
+  drainFavs();
 }
 
+// One write at a time: the import and every toggle go through the same queue.
 async function drainFavs() {
   if (favs.busy) return;
   favs.busy = true;
   const ep = session.epoch;
   try {
     while (favs.queue.length && ep === session.epoch) {
-      const item = favs.queue.shift();
-      if (item.ep !== session.epoch) continue;
+      const item = favs.queue[0];
+      let failed = false;
       try {
-        const data = await api('/api/favorites', { path: item.path, favorite: item.on });
-        if (item.ep !== session.epoch) continue;
-        if (data.paths.includes(item.path)) favs.set.add(item.path); else favs.set.delete(item.path);
+        if (item.kind === 'import') {
+          const paths = await importLocalFavs();
+          if (ep === session.epoch && paths) favs.confirmed = new Set(paths);
+        } else {
+          const data = await api('/api/favorites', { path: item.path, favorite: item.on });
+          if (ep === session.epoch) {
+            if (data.paths.includes(item.path)) favs.confirmed.add(item.path); else favs.confirmed.delete(item.path);
+          }
+        }
       } catch (e) {
-        if (item.ep !== session.epoch) continue;
-        if (item.on) favs.set.delete(item.path); else favs.set.add(item.path);
-        favs.redraw();
-        flash(t('fav_failed'));
+        failed = true;
       }
+      if (ep !== session.epoch) return;
+      favs.queue.shift();
+      favView();
+      favs.redraw();
+      if (failed && item.kind === 'toggle') flash(t('fav_failed'));
     }
   } finally {
     if (ep === session.epoch) favs.busy = false;
@@ -1200,10 +1241,10 @@ async function drainFavs() {
 
 function toggleFav(path) {
   const on = !favs.set.has(path);
-  if (on) favs.set.add(path); else favs.set.delete(path);
+  favs.queue.push({ kind: 'toggle', path, on, ep: session.epoch });
+  favView();
   favs.redraw();
-  dropLocalFav(path);
-  favs.queue.push({ path, on, ep: session.epoch });
+  if (!on) dropLocalFav(path);
   drainFavs();
   return on;
 }
@@ -1217,7 +1258,7 @@ function paintFavBtn(btn, on) {
   btn.textContent = on ? '★' : '☆';
   btn.classList.toggle('on', on);
   btn.setAttribute('aria-pressed', String(on));
-  btn.setAttribute('aria-label', on ? 'Unpin favorite' : 'Pin favorite');
+  btn.setAttribute('aria-label', on ? t('fav_remove') : t('fav_add'));
 }
 
 function bindFavBtn(sel, path, paint = paintFavBtn) {
@@ -1246,8 +1287,6 @@ async function showRecipe(path) {
     else if (r.pizza) renderPizzaRecipe(r, { key: 'rh:r:' + path });
     else renderRecipe(r, { key: 'rh:r:' + path });
     bindRecipeImprovement(r);
-    if (r.pizza && r.path !== PIZZA_DOUGH_PATH) bindFavBtn('#pizza-fav', r.path, paintPizzaFav);
-    else bindFavBtn('#recipe-fav', r.path);
     Wake.on();
     window.scrollTo(0, 0);
   } catch (e) {
@@ -1452,6 +1491,7 @@ function renderPizzaRecipe(recipe, { key }) {
       </section>` : ''}
       ${sourceHtml(recipe)}
     </article>`;
+  bindFavBtn('#pizza-fav', recipe.path, paintPizzaFav);
 
   const form = $('#topping-settings');
   const { diameter, count } = form.elements;
@@ -1565,6 +1605,7 @@ function renderPizzaDough(recipe) {
       </section>
       ${sourceHtml(recipe)}
     </article>`;
+  bindFavBtn('#recipe-fav', recipe.path);
 
   const form = $('#dough-settings');
   const { diameter, count, crust, glutenFree } = form.elements;
@@ -2021,7 +2062,7 @@ async function showList(section = '') {
     const card = r => {
       const isFav = favs.has(r.path);
       return `<li>
-        <button type="button" class="fav-btn ${isFav ? 'on' : ''}" data-fav="${esc(r.path)}" aria-label="${isFav ? 'Unpin favorite' : 'Pin favorite'}">${isFav ? '★' : '☆'}</button>
+        <button type="button" class="fav-btn ${isFav ? 'on' : ''}" data-fav="${esc(r.path)}" aria-label="${isFav ? t('fav_remove') : t('fav_add')}">${isFav ? '★' : '☆'}</button>
         <a href="${recipeHref(r, section)}"><div class="card">
           <h3>${esc(r.title)}</h3>
           ${r.description ? `<p class="rcard-desc">${esc(r.description)}</p>` : ''}

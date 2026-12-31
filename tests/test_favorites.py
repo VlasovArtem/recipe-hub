@@ -140,3 +140,27 @@ def test_favorites_survive_reindex(fresh_state):
     recipe_index.reset_init_cache()
     recipe_index.sync()
     assert client.get("/api/favorites").json() == {"paths": [BORSCHT]}
+
+
+def test_noncanonical_paths_rejected_and_import_non_list():
+    client = _client()
+    for bad in ("Soup/../Soup/Borscht", "Soup//Borscht", "/Soup/Borscht"):
+        assert _post(client, bad, True).status_code == 422
+    assert client.post("/api/favorites/import", json={"paths": "x"}).status_code == 422
+    res = client.post("/api/favorites/import", json={"paths": ["Soup//Borscht", "Soup/Borscht"]})
+    assert res.json() == {"paths": [BORSCHT]}
+
+
+def test_import_io_error_is_503_not_partial():
+    client = _client()
+    real = os.stat
+
+    def boom(p, *a, **k):
+        if str(p).endswith("Borscht.md"):
+            raise PermissionError(13, "denied")
+        return real(p, *a, **k)
+
+    with patch("recipehub.server.os.stat", boom):
+        res = client.post("/api/favorites/import", json={"paths": [DOUGH, BORSCHT]})
+    assert res.status_code == 503
+    assert client.get("/api/favorites").json() == {"paths": []}

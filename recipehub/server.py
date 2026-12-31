@@ -4,9 +4,12 @@ Run:  python -m recipehub.server
 """
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
+import posixpath
+import stat
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -474,14 +477,24 @@ async def post_favorite(request: Request):
     if not isinstance(path, str) or not isinstance(favorite, bool):
         return JSONResponse(_BAD_FAVORITE, status_code=422)
     try:
+        if not _canonical_fav(path):
+            raise ValueError("not canonical")
         vault.resolve(path)
-    except (ValueError, OSError):
+    except (ValueError, OSError, RuntimeError):
         return JSONResponse(_BAD_FAVORITE, status_code=422)
     try:
         await run_in_threadpool(accounts.set_favorite, request.state.user[0], path, favorite)
         return await _favorites_reply(request.state.user[0])
     except accounts.AccountsUnavailable:
         return _unavailable()
+
+
+class _VaultUnreadable(Exception):
+    """A note could not be checked because of an access or I/O error."""
+
+
+def _canonical_fav(path: str) -> bool:
+    return bool(path) and path != "." and not path.startswith("/") and posixpath.normpath(path) == path
 
 
 def _importable(paths: list) -> list[str]:
@@ -491,13 +504,30 @@ def _importable(paths: list) -> list[str]:
             continue
         if p in ("/pizza/dough", "pizza/dough"):
             p = PIZZA_DOUGH_PATH
-        try:
-            ok = vault.resolve(p).is_file()
-        except (ValueError, OSError):
+        if not _canonical_fav(p):
             continue
+        try:
+            target = vault.resolve(p)
+        except ValueError:
+            continue
+        except (OSError, RuntimeError) as e:
+            if isinstance(e, OSError) and e.errno not in _MISSING_ERRNOS and not isinstance(e, FileNotFoundError):
+                raise _VaultUnreadable(str(e)) from e
+            continue
+        try:
+            ok = stat.S_ISREG(os.stat(target).st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as e:
+            if e.errno in _MISSING_ERRNOS:
+                continue
+            raise _VaultUnreadable(str(e)) from e
         if ok and p not in out:
             out.append(p)
     return out
+
+
+_MISSING_ERRNOS = {errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENAMETOOLONG}
 
 
 @app.post("/api/favorites/import")
@@ -512,7 +542,10 @@ async def import_favorites(request: Request):
         os.listdir(CFG.recipes_dir)
     except OSError:
         return JSONResponse({"detail": "Recipes folder unavailable."}, status_code=503)
-    keep = await run_in_threadpool(_importable, paths)
+    try:
+        keep = await run_in_threadpool(_importable, paths)
+    except _VaultUnreadable:
+        return JSONResponse({"detail": "Recipes folder unavailable."}, status_code=503)
     try:
         await run_in_threadpool(accounts.import_favorites, request.state.user[0], keep)
         return await _favorites_reply(request.state.user[0])
