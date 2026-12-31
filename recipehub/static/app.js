@@ -2621,6 +2621,8 @@ async function showSettings() {
   const modes = ['local', 'local_verify', 'remote'];
   const backends = ['ollama', 'claude', 'codex', 'agy'];
   let choices = {};
+  const CUSTOM = '!custom';  // '!' is outside the valid model alphabet
+  let base = { ...(data.models || {}) };  // models as last seen on the server
   const effective = e => `${t('set_now')}: ${esc(e.drafts)} · ${esc(e.conversion.join(', '))} · ${esc(e.translation)}`
     + (e.check.length ? ` · ✓ ${esc(e.check.join(', '))}` : '');
   app.innerHTML = `
@@ -2658,28 +2660,31 @@ async function showSettings() {
       const current = keep ? select.value : (saved[b] || '');
       const text = keep ? custom.value : '';
       const options = [['', `${t('set_model_default')} (${(data.defaults || {})[b] || ''})`]];
-      const extra = keep ? (current && current !== '__custom' ? current : '') : (saved[b] || '');
-      if (extra && !list.includes(extra)) options.push([extra, extra]);
+      const extras = [saved[b] || '', keep && current !== CUSTOM ? current : ''];
+      for (const extra of extras) {
+        if (extra && !list.includes(extra) && !options.some(o => o[0] === extra)) options.push([extra, extra]);
+      }
       list.forEach(m => options.push([m, m]));
-      options.push(['__custom', t('set_model_custom')]);
+      options.push([CUSTOM, t('set_model_custom')]);
       select.innerHTML = options.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join('');
       select.value = options.some(o => o[0] === current) ? current : '';
       custom.value = text;
-      custom.hidden = select.value !== '__custom';
+      custom.hidden = select.value !== CUSTOM;
     }
   };
-  fillModels(data.models || {}, false);
+  fillModels(base, false);
   api('/api/settings/models').then(found => {
     if (!form.isConnected || !found || typeof found !== 'object') return;
     choices = found;
-    fillModels({}, true);
+    fillModels(base, true);
   }).catch(() => {});
   const modelsBody = () => {
     const out = {};
     for (const b of backends) {
       const select = form.querySelector(`select[data-backend="${b}"]`);
-      out[b] = select.value === '__custom'
+      const value = select.value === CUSTOM
         ? form.querySelector(`input[data-custom="${b}"]`).value.trim() : select.value;
+      if (value !== (base[b] || '')) out[b] = value;  // only changes, resets included
     }
     return out;
   };
@@ -2687,7 +2692,7 @@ async function showSettings() {
   form.onchange = e => {
     if (e && e.target && e.target.matches && e.target.matches('select[data-backend]')) {
       const custom = form.querySelector(`input[data-custom="${e.target.dataset.backend}"]`);
-      custom.hidden = e.target.value !== '__custom';
+      custom.hidden = e.target.value !== CUSTOM;
     }
     cloud(picked());
     if (!saving) status.textContent = '';  // an old "Saved" no longer describes the form
@@ -2709,7 +2714,8 @@ async function showSettings() {
       if (radio) radio.checked = true;
       $('#set-provider').value = saved.provider;
       if (saved.defaults) data.defaults = saved.defaults;
-      fillModels(saved.models || {}, false);
+      base = { ...(saved.models || {}) };
+      fillModels(base, false);
       cloud(saved.mode);
       $('#set-env').hidden = saved.source === 'env';
       status.textContent = t('set_saved');
