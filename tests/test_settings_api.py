@@ -26,6 +26,7 @@ from recipehub import generator, index, llm, model_choices, server, settings  # 
 from recipehub.config import CFG  # noqa: E402
 from tests.auth_helpers import login, signup  # noqa: E402
 from tests.test_auth_gate import _keys  # noqa: E402
+from tests.test_settings import _answer  # noqa: E402
 
 KEYS = {"mode", "provider", "source", "providers", "effective", "check_enabled", "models"}
 EFFECTIVE = {"drafts", "conversion", "translation", "check"}
@@ -216,9 +217,9 @@ def test_status_reports_backend():
         status = client.get("/api/status").json()
         assert status["model"] == f"Claude ({CFG.claude_model})"
         ask = client.get("/api/ask").json()
-        assert ask["drafting"] == "Claude"
+        assert ask["drafting"] == f"Claude ({CFG.claude_model})"
         assert _post(client, "local", "claude").status_code == 200
-        assert client.get("/api/ask").json()["drafting"] == "Ollama"
+        assert client.get("/api/ask").json()["drafting"] == "Ollama (local-model)"
 
 
 def test_settings_api_rejects_stale_cli_path():
@@ -325,3 +326,135 @@ def test_model_dropdown_strings_en_ru():
     need = {"set_models", "set_model_default", "set_model_custom", "set_model_ollama"}
     assert need <= en and need <= ru
     assert "/api/settings/models" in js[js.index("showSettings"):]
+
+
+def test_ask_view_has_name_labels():
+    with env():
+        settings.save("local_verify", "codex", {"codex": "gpt-x", "ollama": "big"})
+        view = server.ask_settings()
+        assert view["drafting"] == "Ollama (big)"
+        assert view["reviewers"] == ["Codex (gpt-x)"]
+        assert view["review"] is True
+        with patch.object(CFG, "recipe_review_model", ""):
+            settings.save("local", "claude", {"codex": "", "ollama": ""})
+            view = server.ask_settings()
+            assert view["reviewers"] == []
+            assert view["drafting"] == "Ollama (local-model)"
+
+
+def test_ask_view_has_action_labels():
+    with env(translate_model="tm"):
+        settings.save("remote", "claude", {"claude": "opus"})
+        view = server.ask_settings()
+        assert view["ideas"] == "Claude (opus)"
+        assert view["conversion"] == "Claude (opus)"
+        assert view["translation"] == "Claude (opus)"
+    with env(translate_model="tm", translate_backend="ollama"):
+        assert not _file().exists()
+        assert server.ask_settings()["translation"] == "Ollama (tm)"
+
+
+def test_job_labels_fixed_at_start():
+    in_draft, in_check = threading.Event(), threading.Event()
+    free_draft, free_check = threading.Event(), threading.Event()
+
+    def claude(schema, system, user, *args, **kwargs):
+        if schema["title"] == "Extracted":
+            in_draft.set()
+            assert free_draft.wait(10)
+        else:
+            in_check.set()
+            assert free_check.wait(10)
+        return _answer(schema["title"], user)
+
+    try:
+        with env() as client, patch.object(generator, "chat_json", llm.chat_json), \
+                patch.object(llm, "_claude", claude):
+            settings.save("remote", "claude", {"claude": "opus"})
+            response = client.post("/api/ask", json={"message": "a simple pancake recipe"})
+            assert response.status_code == 202
+            rid = response.json()["id"]
+            assert in_draft.wait(10)
+            assert _post(client, "remote", "claude", models={"claude": "sonnet"}).status_code == 200
+            job = client.get(f"/api/ask/{rid}").json()
+            assert job["stage"] == "drafting"
+            assert job["drafting"] == "Claude (opus)"
+            free_draft.set()
+            assert in_check.wait(10)
+            job = client.get(f"/api/ask/{rid}").json()
+            assert job["stage"] == "reviewing"
+            assert job["reviewer"] == "Claude (opus)"
+            assert "sonnet" not in json.dumps(job)
+            free_check.set()
+            job = _wait(client, rid)
+            assert job["stage"] == "done", job
+            assert "sonnet" not in json.dumps(job)
+    finally:
+        free_draft.set()
+        free_check.set()
+
+
+def test_manual_job_has_labels():
+    in_convert, free = threading.Event(), threading.Event()
+
+    def agy(schema, system, user, *args, **kwargs):
+        in_convert.set()
+        assert free.wait(10)
+        return _answer(schema["title"], user)
+
+    try:
+        with env(auto_translate=False, recipe_nutrition_fetch=False) as client, \
+                patch.object(server.manual, "chat_json", llm.chat_json), patch.object(llm, "_agy", agy):
+            CFG.recipes_dir.mkdir(parents=True, exist_ok=True)
+            settings.save("remote", "agy", {"agy": "gem-a"})
+            body = {"title": "Quick Pancakes", "course": "", "ingredients": ["250 g flour"],
+                    "method": "mix everything and rest 10 minutes\nfry 2-3 min per side", "servings": 4}
+            response = client.post("/api/recipes/manual", json=body)
+            assert response.status_code == 202, response.text
+            jid = response.json()["id"]
+            assert in_convert.wait(10)
+            job = client.get(f"/api/recipes/manual/{jid}").json()
+            assert job["stage"] == "converting"
+            assert job.get("model") == "Antigravity (gem-a)"
+            free.set()
+            for _ in range(200):
+                job = client.get(f"/api/recipes/manual/{jid}").json()
+                if job["stage"] in ("done", "failed"):
+                    break
+                time.sleep(0.05)
+            assert job["stage"] == "done", job
+            assert job.get("model") == "Antigravity (gem-a)"
+    finally:
+        free.set()
+
+
+def test_rejected_draft_model_named():
+    called = []
+
+    def other(name):
+        def fn(*args, **kwargs):
+            called.append(name)
+            raise AssertionError(name)
+        return fn
+
+    def claude(*args, **kwargs):
+        raise llm.LLMError("Claude: model bad-m not found")
+
+    with env(), patch.object(generator, "chat_json", llm.chat_json), patch.object(llm, "_claude", claude), \
+            patch.object(llm, "_codex", other("codex")), patch.object(llm, "_agy", other("agy")), \
+            patch.object(llm, "_ollama", other("ollama")):
+        settings.save("remote", "claude", {"claude": "bad-m"})
+        rid = "rid-bad-model"
+        server._requests[rid] = {"stage": "drafting", "drafting": "Claude (bad-m)", "drafting_local": False}
+        server._run_request(rid, server.AskIn(message="pancakes"), None, settings.routing())
+        job = server._requests[rid]
+        assert job["stage"] == "failed"
+        assert "Claude (bad-m) could not draft the recipe" in job["error"]
+        assert called == []
+
+
+def test_model_label_strings_en_ru():
+    js = (ROOT / "recipehub" / "static" / "app.js").read_text()
+    en, ru = _keys(js, "en", "  ru: {"), _keys(js, "ru", None)
+    need = {"model_runs", "model_checks", "model_working"}
+    assert need <= en and need <= ru
