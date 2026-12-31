@@ -82,6 +82,20 @@ const I18N = {
     add_st_working: 'Working…',
     cook_from_list: 'Cook from my list',
     drafts: 'Drafts',
+    settings: 'Settings',
+    set_title: 'Settings',
+    set_env: 'No settings are saved: the backend comes from .env.',
+    set_mode: 'Mode',
+    set_local: 'Local: everything runs on Ollama on this Mac.',
+    set_local_verify: 'Local + verify: Ollama drafts, the selected provider checks recipe requests and improvements.',
+    set_remote: 'Remote: the selected provider does all model work, drafts included.',
+    set_provider: 'Provider',
+    set_unavailable: 'not installed',
+    set_cloud: 'Note text is sent to the cloud service of the selected provider. This app has no login: anyone who can open it can change these settings.',
+    set_save: 'Save',
+    set_saved: 'Saved.',
+    set_pick: 'Choose a mode and a provider.',
+    set_now: 'In effect now',
     menu: 'Menu',
     convert_notes: 'Convert new notes now',
     background_job: 'Background job',
@@ -162,6 +176,20 @@ const I18N = {
     add_st_working: 'Работаю…',
     cook_from_list: 'Из моих продуктов',
     drafts: 'Черновики',
+    settings: 'Настройки',
+    set_title: 'Настройки',
+    set_env: 'Сохранённых настроек нет: бэкенд берётся из .env.',
+    set_mode: 'Режим',
+    set_local: 'Локально: всё работает на Ollama на этом Mac.',
+    set_local_verify: 'Локально + проверка: черновики пишет Ollama, запросы и улучшения рецептов проверяет выбранный провайдер.',
+    set_remote: 'Облако: всю работу с моделью, включая черновики, делает выбранный провайдер.',
+    set_provider: 'Провайдер',
+    set_unavailable: 'не установлен',
+    set_cloud: 'Текст заметок отправляется в облачный сервис выбранного провайдера. В приложении нет входа: любой, кто может его открыть, может менять эти настройки.',
+    set_save: 'Сохранить',
+    set_saved: 'Сохранено.',
+    set_pick: 'Выберите режим и провайдера.',
+    set_now: 'Сейчас действует',
     menu: 'Меню',
     convert_notes: 'Конвертировать заметки',
     background_job: 'Фоновая задача',
@@ -1662,6 +1690,7 @@ async function showList(section = '') {
           <a role="menuitem" href="#/ask">${t('ask_recipe')}</a>
           <a role="menuitem" href="#/new">＋ ${t('cook_from_list')}</a>
           <a role="menuitem" href="#/drafts">${t('drafts')} (${data.draft_count})</a>
+          <a role="menuitem" href="#/settings">${t('settings')}</a>
           <button type="button" role="menuitem" id="scan">${t('convert_notes')}</button>
         </div>
       </details>`}
@@ -2153,9 +2182,12 @@ async function showAsk() {
     status.className = 'muted';
     status.innerHTML = '<span class="spin" aria-hidden="true"></span> ' + esc(text);
   };
+  let drafting = 'Ollama';
   async function poll(id) {
     const stages = {
-      drafting: 'Drafting on this Mac. The local model can take a few minutes.',
+      drafting: drafting === 'Ollama'
+        ? 'Drafting on this Mac. The local model can take a few minutes.'
+        : `Drafting with ${drafting}. This can take a few minutes.`,
       nutrition: 'Looking up ingredient nutrition…',
     };
     message.disabled = button.disabled = true;
@@ -2206,11 +2238,14 @@ async function showAsk() {
   try {
     const settings = await api('/api/ask');
     if (!form.isConnected) return;
+    drafting = settings.drafting || drafting;
     review.textContent = settings.cloud_review.length
       ? `Review may send your request and draft to ${settings.cloud_review.join(', ')} in that order.`
       : settings.review
         ? (settings.reviewers.length ? `Reviewed locally by ${settings.reviewers.join(', ')}.` : 'No reviewer is configured.')
-        : 'Ollama generates the recipe on this Mac. Review is off.';
+        : settings.drafting === 'Ollama'
+          ? 'Ollama generates the recipe on this Mac. Review is off.'
+          : `${settings.drafting} generates the recipe in the cloud. Review is off.`;
     if (existing) await poll(existing);
     else button.disabled = false;
   } catch (error) {
@@ -2360,6 +2395,65 @@ async function showDrafts() {
   } catch (error) {
     if (loading.isConnected) loading.textContent = error.message;
   }
+}
+
+async function showSettings() {
+  setBar(t('set_title'), true);
+  Wake.off();
+  app.onclick = app.onchange = app.onsubmit = null;
+  app.innerHTML = `<p class="muted" role="status">…</p>`;
+  const loading = app.firstElementChild;
+  let data;
+  try {
+    data = await api('/api/settings');
+  } catch (error) {
+    if (loading.isConnected) loading.textContent = error.message;
+    return;
+  }
+  if (!loading.isConnected) return;
+  const names = { claude: 'Claude', codex: 'Codex', agy: 'Gemini (agy)' };
+  const modes = ['local', 'local_verify', 'remote'];
+  const effective = e => `${t('set_now')}: ${esc(e.drafts)} · ${esc(e.conversion.join(', '))} · ${esc(e.translation)}`
+    + (e.check.length ? ` · ✓ ${esc(e.check.join(', '))}` : '');
+  app.innerHTML = `
+    <form class="card" id="settings-form">
+      ${data.source === 'env' ? `<p class="muted">${esc(t('set_env'))}</p>` : ''}
+      <fieldset class="set-group"><legend>${esc(t('set_mode'))}</legend>
+        ${modes.map(m => `<label class="set-opt"><input type="radio" name="mode" value="${m}" ${data.mode === m ? 'checked' : ''}> <span>${esc(t('set_' + m))}</span></label>`).join('')}
+      </fieldset>
+      <label class="field"><span>${esc(t('set_provider'))}</span>
+        <select id="set-provider">
+          <option value="" ${data.provider ? '' : 'selected'} disabled>—</option>
+          ${data.providers.map(p => `<option value="${esc(p.id)}" ${data.provider === p.id ? 'selected' : ''}>${esc(names[p.id] || p.id)}${p.available ? '' : ` (${esc(t('set_unavailable'))})`}</option>`).join('')}
+        </select>
+      </label>
+      <p class="muted small" id="set-cloud" hidden>${esc(t('set_cloud'))}</p>
+      <button class="btn" type="submit">${esc(t('set_save'))}</button>
+      <p role="status" id="set-status" class="small"></p>
+      <p class="muted small" id="set-effective">${effective(data.effective)}</p>
+    </form>`;
+  const form = $('#settings-form');
+  const cloud = () => {
+    const mode = (form.querySelector('input[name="mode"]:checked') || {}).value;
+    $('#set-cloud').hidden = mode !== 'local_verify' && mode !== 'remote';
+  };
+  cloud();
+  form.onchange = cloud;
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const status = $('#set-status');
+    const mode = (form.querySelector('input[name="mode"]:checked') || {}).value;
+    const provider = $('#set-provider').value;
+    if (!mode || !provider) { status.textContent = t('set_pick'); return; }
+    try {
+      const saved = await api('/api/settings', { mode, provider });
+      if (!form.isConnected) return;
+      status.textContent = t('set_saved');
+      $('#set-effective').innerHTML = effective(saved.effective);
+    } catch (error) {
+      if (form.isConnected) status.textContent = error.message;
+    }
+  };
 }
 
 const draftSections = { details: 'Recipe details', ingredients: 'Ingredients', steps: 'Steps', notes: 'Notes' };
@@ -2688,6 +2782,7 @@ function route() {
   else if (h === '#/ask') showAsk();
   else if (h === '#/add') showAdd();
   else if (h === '#/drafts') showDrafts();
+  else if (h === '#/settings') showSettings();
   else if (h.startsWith('#/draft/')) showDraft(decodeURIComponent(h.slice(8)));
   else showList();
 }

@@ -8,14 +8,14 @@ import logging
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, StringConstraints
+from pydantic import BaseModel, StringConstraints, ValidationError
 
 from . import drafts, generator, index as recipe_index, manual, settings, translations, vault
 from .config import CFG
@@ -268,7 +268,49 @@ def recipe_group(body: GroupIn):
 
 @app.get("/api/status")
 def status():
-    return {"model": CFG.model, "recipes_dir": str(CFG.recipes_dir), "events": list(vault.EVENTS)}
+    first = settings.routing().conversion[0]
+    model = CFG.model if first == "ollama" else settings.label(first)
+    return {"model": model, "recipes_dir": str(CFG.recipes_dir), "events": list(vault.EVENTS)}
+
+
+def _settings_view() -> dict:
+    route = settings.routing()
+    check = list(generator.reviewers_for(route)) if route.check_enabled else []
+    return {
+        "mode": route.mode, "provider": route.provider, "source": route.source,
+        "providers": [{"id": p, "available": bool(settings.available(p))} for p in settings.PROVIDERS],
+        "effective": {"drafts": route.drafts, "conversion": list(route.conversion),
+                      "translation": route.translation, "check": check},
+        "check_enabled": route.check_enabled,
+    }
+
+
+class SettingsIn(BaseModel):
+    mode: Literal["local", "local_verify", "remote"]
+    provider: Literal["claude", "codex", "agy"]
+
+
+@app.get("/api/settings")
+def get_settings():
+    return _settings_view()
+
+
+@app.post("/api/settings")
+async def post_settings(request: Request):
+    content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    if content_type != "application/json":
+        raise HTTPException(415, "Content-Type must be application/json")
+    try:
+        body = SettingsIn.model_validate_json(await request.body())
+    except ValidationError:
+        raise HTTPException(422, "Send {mode, provider} with a known mode and provider.")
+    if body.mode != "local" and not settings.available(body.provider):
+        raise HTTPException(422, f"{settings.label(body.provider)} is not installed on this machine.")
+    try:
+        await run_in_threadpool(settings.save, body.mode, body.provider)
+    except OSError as error:
+        raise HTTPException(500, f"Could not save the settings: {error}")
+    return _settings_view()
 
 
 @app.post("/api/scan")
@@ -430,6 +472,7 @@ def ask_settings():
     route = settings.routing()
     available = generator.reviewers_for(route) if route.check_enabled else {}
     return {"review": route.check_enabled, "reviewers": list(available.values()),
+            "drafting": settings.label(route.drafts),
             "cloud_review": [label for backend, label in available.items() if backend != "ollama"]}
 
 
