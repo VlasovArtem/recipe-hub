@@ -48,6 +48,36 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Recipe Hub", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
+_OPEN = {("GET", "/"), ("HEAD", "/"), ("GET", "/manifest.webmanifest"),
+         ("GET", "/api/health"), ("POST", "/api/auth/signup"),
+         ("POST", "/api/auth/login"), ("POST", "/api/auth/logout")}
+
+
+@app.middleware("http")
+async def auth_gate(request: Request, call_next):
+    method, path = request.method, request.url.path
+    if method == "POST":
+        site = request.headers.get("sec-fetch-site")
+        if site is not None and site not in ("same-origin", "none"):
+            return JSONResponse({"detail": "Forbidden."}, status_code=403)
+    is_static = path.startswith("/static/") and method in ("GET", "HEAD")
+    if is_static or (method, path) in _OPEN:
+        response = await call_next(request)
+        if is_static:
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+    token = request.cookies.get("rh_session")
+    if not token:
+        return JSONResponse({"detail": "Login required."}, status_code=401)
+    try:
+        found = await run_in_threadpool(accounts.session_user, token)
+    except accounts.AccountsUnavailable:
+        return JSONResponse({"detail": "Account store unavailable."}, status_code=500)
+    if found is None:
+        return JSONResponse({"detail": "Login required."}, status_code=401)
+    request.state.user = (found[0], found[1])
+    return await call_next(request)
+
 
 @app.get("/")
 def index():

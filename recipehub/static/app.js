@@ -97,6 +97,19 @@ const I18N = {
     set_pick: 'Choose a mode and a provider.',
     set_now: 'In effect now',
     menu: 'Menu',
+    login_title: 'Log in',
+    username: 'Username',
+    password: 'Password',
+    login: 'Log in',
+    signup: 'Sign up',
+    logout: name => `Log out (${name})`,
+    err_401: 'Wrong username or password.',
+    err_409: 'This username is taken.',
+    err_422: 'Username: 3-32 letters, digits, . _ -; password: 8-128 characters.',
+    err_generic: 'Something went wrong. Try again.',
+    logging_out: 'Logging out…',
+    logout_failed: 'Could not log out. Check your connection and retry.',
+    retry: 'Retry',
     convert_notes: 'Convert new notes now',
     background_job: 'Background job',
     screen_on: 'Screen on',
@@ -191,6 +204,19 @@ const I18N = {
     set_pick: 'Выберите режим и провайдера.',
     set_now: 'Сейчас действует',
     menu: 'Меню',
+    login_title: 'Вход',
+    username: 'Имя пользователя',
+    password: 'Пароль',
+    login: 'Войти',
+    signup: 'Зарегистрироваться',
+    logout: name => `Выйти (${name})`,
+    err_401: 'Неверное имя пользователя или пароль.',
+    err_409: 'Это имя уже занято.',
+    err_422: 'Имя: 3-32 символа (буквы, цифры, . _ -); пароль: 8-128 символов.',
+    err_generic: 'Что-то пошло не так. Попробуйте ещё раз.',
+    logging_out: 'Выход…',
+    logout_failed: 'Не удалось выйти. Проверьте соединение и повторите.',
+    retry: 'Повторить',
     convert_notes: 'Конвертировать заметки',
     background_job: 'Фоновая задача',
     screen_on: 'Экран вкл',
@@ -239,17 +265,35 @@ function t(key, ...args) {
   return typeof val === 'function' ? val(...args) : val;
 }
 
+const session = { user: null, epoch: 0 };
+function endSession() { session.epoch++; session.user = null; }
+
 async function api(path, body) {
+  const ep = session.epoch;
   const opt = body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {};
-  const r = await fetch(path, opt);
-  if (!r.ok) {
-    let msg = r.statusText;
-    try { msg = (await r.json()).detail || msg; } catch { /* not json */ }
-    const error = new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
-    error.status = r.status;
-    throw error;
+  try {
+    const res = await fetch(path, opt);
+    if (ep !== session.epoch) return new Promise(() => {});
+    if (res.status === 401 && !path.startsWith('/api/auth/')) {
+      endSession();
+      showLogin();
+      return new Promise(() => {});
+    }
+    if (!res.ok) {
+      let msg = res.statusText;
+      try { msg = (await res.json()).detail || msg; } catch { /* not json */ }
+      if (ep !== session.epoch) return new Promise(() => {});
+      const error = new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
+      error.status = res.status;
+      throw error;
+    }
+    const data = await res.json();
+    if (ep !== session.epoch) return new Promise(() => {});
+    return data;
+  } catch (e) {
+    if (ep !== session.epoch) return new Promise(() => {});
+    throw e;
   }
-  return r.json();
 }
 
 function setBar(title, back) {
@@ -694,7 +738,9 @@ function sourceHtml(r) {
 const GROUP_PRESETS = ['Breakfast', 'Mains', 'Soups', 'Salads', 'Sides', 'Desserts', 'Baking', 'Bread', 'Pizza', 'Snacks', 'Drinks'];
 let knownGroups = [];
 
+let groupSheetClose = null;
 function openGroupSheet(r, onSaved) {
+  if (groupSheetClose) groupSheetClose();
   const existing = [...new Set([...knownGroups, ...GROUP_PRESETS])];
   const bg = document.createElement('div');
   bg.className = 'sheet-bg';
@@ -709,7 +755,8 @@ function openGroupSheet(r, onSaved) {
       </div>
     </form>
   </div>`;
-  const close = () => { document.removeEventListener('keydown', onKey); bg.remove(); };
+  const close = () => { document.removeEventListener('keydown', onKey); bg.remove(); if (groupSheetClose === close) groupSheetClose = null; };
+  groupSheetClose = close;
   const onKey = e => { if (e.key === 'Escape') close(); };
   document.addEventListener('keydown', onKey);
   bg.addEventListener('click', e => { if (e.target === bg || e.target.closest('[data-gclose]')) close(); });
@@ -1692,6 +1739,7 @@ async function showList(section = '') {
           <a role="menuitem" href="#/drafts">${t('drafts')} (${data.draft_count})</a>
           <a role="menuitem" href="#/settings">${t('settings')}</a>
           <button type="button" role="menuitem" id="scan">${t('convert_notes')}</button>
+          <button type="button" role="menuitem" id="logout">${esc(t('logout', session.user))}</button>
         </div>
       </details>`}
     </div>
@@ -1959,6 +2007,8 @@ async function showList(section = '') {
     };
     document.addEventListener('click', closeMenu);
   }
+  const logoutBtn = $('#logout');
+  if (logoutBtn) logoutBtn.onclick = () => doLogout();
   const scanBtn = $('#scan');
   scanBtn.onclick = async () => {
     scanBtn.disabled = true;
@@ -2791,6 +2841,7 @@ function route() {
   teardownCookMode();
   Timers.closeSheet();
   Timers.setContext(false);
+  if (!session.user) return showLogin();
   const h = location.hash || '#/';
   const section = Object.keys(SECTION_ROUTES).find(name => h === SECTION_ROUTES[name]);
   const recipeSection = Object.keys(SECTION_ROUTES).find(name => h.startsWith(`${SECTION_ROUTES[name]}/r/`));
@@ -2809,6 +2860,98 @@ function route() {
   else if (h.startsWith('#/draft/')) showDraft(decodeURIComponent(h.slice(8)));
   else showList();
 }
+let logoutState = null; // null | 'pending' | 'failed'
+let authBusy = false;
+
+function resetForLogin() {
+  app.onclick = null;
+  app.onchange = null;
+  app.onsubmit = null;
+  teardownCookMode();
+  Timers.closeSheet();
+  if (groupSheetClose) groupSheetClose();
+  Timers.setContext(false);
+}
+
+function doLogout() {
+  if (logoutState === 'pending') return;
+  endSession();
+  logoutState = 'pending';
+  renderLogout();
+  api('/api/auth/logout', {}).then(() => {
+    logoutState = null;
+    showLogin();
+  }).catch(() => {
+    logoutState = 'failed';
+    renderLogout();
+  });
+}
+
+function renderLogout() {
+  const existing = $('#logout-state');
+  if (existing && existing.dataset.lang === getLang() && existing.dataset.state === logoutState) return;
+  resetForLogin();
+  setBar(t('login_title'), false);
+  const failed = logoutState === 'failed';
+  app.innerHTML = `<div class="card login" id="logout-state" data-lang="${getLang()}" data-state="${logoutState}">
+    <p ${failed ? 'class="err" role="alert"' : ''}>${esc(t(failed ? 'logout_failed' : 'logging_out'))}</p>
+    ${failed ? `<div class="row"><button type="button" class="btn primary" id="logout-retry">${esc(t('retry'))}</button></div>` : ''}
+  </div>`;
+  const retry = $('#logout-retry');
+  if (retry) retry.onclick = () => { logoutState = null; doLogout(); };
+}
+
+function showLogin() {
+  if (logoutState) return renderLogout();
+  const existing = $('#login-form');
+  if (existing && existing.dataset.lang === getLang()) return;
+  const keep = existing ? $('#lg-user', existing).value : '';
+  resetForLogin();
+  setBar(t('login_title'), false);
+  app.innerHTML = `<form class="card login" id="login-form" data-lang="${getLang()}" novalidate>
+    <label>${t('username')}<input id="lg-user" name="username" autocomplete="username" autocapitalize="none" spellcheck="false"></label>
+    <label>${t('password')}<input id="lg-pass" name="password" type="password" autocomplete="current-password"></label>
+    <p class="err" id="lg-err" role="alert" hidden></p>
+    <div class="row">
+      <button type="submit" class="btn primary" data-act="login">${t('login')}</button>
+      <button type="submit" class="btn" data-act="signup">${t('signup')}</button>
+    </div>
+  </form>`;
+  const form = $('#login-form');
+  $('#lg-user', form).value = keep;
+  let act = 'login';
+  form.onclick = e => {
+    const b = e.target.closest('button[data-act]');
+    if (b) act = b.dataset.act;
+  };
+  const setBusy = busy => form.querySelectorAll('button').forEach(b => { b.disabled = busy; });
+  setBusy(authBusy);
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const action = act;
+    act = 'login';
+    if (authBusy) return;
+    authBusy = true;
+    setBusy(true);
+    $('#lg-err', form).hidden = true;
+    try {
+      const data = await api(action === 'signup' ? '/api/auth/signup' : '/api/auth/login', { username: $('#lg-user', form).value, password: $('#lg-pass', form).value });
+      authBusy = false;
+      session.user = data.username;
+      session.epoch++;
+      route();
+    } catch (ex) {
+      authBusy = false;
+      const cur = $('#login-form');
+      if (!cur) return;
+      cur.querySelectorAll('button').forEach(b => { b.disabled = false; });
+      const err = $('#lg-err', cur);
+      err.textContent = t({ 401: 'err_401', 409: 'err_409', 422: 'err_422' }[ex.status] || 'err_generic');
+      err.hidden = false;
+    }
+  };
+}
+
 const langToggle = $('#lang-toggle');
 if (langToggle) {
   langToggle.addEventListener('click', e => {
@@ -2820,4 +2963,10 @@ if (langToggle) {
 }
 setLang(getLang());
 window.addEventListener('hashchange', route);
-route();
+api('/api/auth/me').then(me => {
+  session.user = me.username;
+  route();
+}).catch(e => {
+  if (e.status === 401) showLogin();
+  else app.innerHTML = `<p class="err">${esc(t('err_generic'))}</p>`;
+});
