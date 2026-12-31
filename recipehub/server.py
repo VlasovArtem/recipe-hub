@@ -4,18 +4,20 @@ Run:  python -m recipehub.server
 """
 from __future__ import annotations
 
+import json
 import logging
+import os
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, StringConstraints
+from pydantic import BaseModel, StringConstraints, ValidationError
 
 from . import drafts, generator, index as recipe_index, manual, settings, translations, vault
 from .config import CFG
@@ -268,7 +270,62 @@ def recipe_group(body: GroupIn):
 
 @app.get("/api/status")
 def status():
-    return {"model": CFG.model, "recipes_dir": str(CFG.recipes_dir), "events": list(vault.EVENTS)}
+    first = settings.routing().conversion[0]
+    model = CFG.model if first == "ollama" else settings.label(first)
+    return {"model": model, "recipes_dir": str(CFG.recipes_dir), "events": list(vault.EVENTS)}
+
+
+def _provider_ready(provider: str) -> bool:
+    """The CLI is found now: a path cached at startup must still be an executable file."""
+    if not settings.available(provider):
+        return False
+    cached = {"codex": CFG.codex_bin, "agy": CFG.agy_bin}.get(provider)
+    return not cached or (os.path.isfile(cached) and os.access(cached, os.X_OK))
+
+
+def _reject_constant(name: str):
+    raise ValueError(f"Invalid JSON constant {name}")
+
+
+def _settings_view() -> dict:
+    route = settings.routing()
+    check = list(generator.reviewers_for(route)) if route.check_enabled else []
+    return {
+        "mode": route.mode, "provider": route.provider, "source": route.source,
+        "providers": [{"id": p, "available": _provider_ready(p)} for p in settings.PROVIDERS],
+        "effective": {"drafts": route.drafts, "conversion": list(route.conversion),
+                      "translation": route.translation, "check": check},
+        "check_enabled": route.check_enabled,
+    }
+
+
+class SettingsIn(BaseModel):
+    mode: Literal["local", "local_verify", "remote"]
+    provider: Literal["claude", "codex", "agy"]
+
+
+@app.get("/api/settings")
+def get_settings():
+    return _settings_view()
+
+
+@app.post("/api/settings")
+async def post_settings(request: Request):
+    content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    if content_type != "application/json":
+        raise HTTPException(415, "Content-Type must be application/json")
+    try:
+        raw = json.loads(await request.body(), parse_constant=_reject_constant)  # NaN, Infinity: not JSON
+        body = SettingsIn.model_validate(raw)
+    except (ValidationError, ValueError, RecursionError):
+        raise HTTPException(422, "Send {mode, provider} with a known mode and provider.")
+    if body.mode != "local" and not _provider_ready(body.provider):
+        raise HTTPException(422, f"{settings.label(body.provider)} is not installed on this machine.")
+    try:
+        await run_in_threadpool(settings.save, body.mode, body.provider)
+    except OSError as error:
+        raise HTTPException(500, f"Could not save the settings: {error}")
+    return _settings_view()
 
 
 @app.post("/api/scan")
@@ -331,7 +388,11 @@ def _run_request(request_id: str, message: str | AskIn | GenerateIn, original_re
     route = route or settings.routing()  # one route for the draft, the pantry call and the check
     def update(**values):
         with _requests_lock:
-            _requests[request_id].update(values)
+            job = _requests[request_id]
+            job.update(values)
+            if job.get("stage") != "drafting":  # the drafting backend is only shown while drafting
+                job.pop("drafting", None)
+                job.pop("drafting_local", None)
 
     try:
         if isinstance(message, ImproveIn) and original_recipe is not None:
@@ -430,6 +491,8 @@ def ask_settings():
     route = settings.routing()
     available = generator.reviewers_for(route) if route.check_enabled else {}
     return {"review": route.check_enabled, "reviewers": list(available.values()),
+            "drafting": settings.label(route.drafts), "drafting_local": route.drafts == "ollama",
+            "ideas": settings.label(route.ideas), "ideas_local": route.ideas == "ollama",
             "cloud_review": [label for backend, label in available.items() if backend != "ollama"]}
 
 
@@ -459,7 +522,9 @@ def _start_request(message: str | AskIn | GenerateIn, original_recipe: Recipe | 
         if len(_requests) >= 8:
             del _requests[next(iter(_requests))]
         request_id = uuid4().hex
-        _requests[request_id] = {"stage": "drafting"}
+        drafter = route.ideas if isinstance(message, GenerateIn) else route.drafts
+        _requests[request_id] = {"stage": "drafting", "drafting": settings.label(drafter),
+                                 "drafting_local": drafter == "ollama"}
         try:
             threading.Thread(target=_run_request, args=(request_id, message, original_recipe, route), daemon=True).start()
         except RuntimeError:

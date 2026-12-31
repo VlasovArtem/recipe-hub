@@ -181,7 +181,8 @@ def scan_once(folder: str | None = None) -> int:
 
 
 def watch_forever(stop: threading.Event) -> None:
-    event(f"Watching {CFG.recipes_dir} with model {CFG.model}")
+    first = settings.routing().conversion[0]
+    event(f"Watching {CFG.recipes_dir} with {CFG.model if first == 'ollama' else settings.label(first)}")
     while not stop.is_set():
         try:
             scan_once()
