@@ -673,3 +673,9 @@ def set_conversion_state(path: str, value: dict | None) -> None:
                     time.time(),
                 ),
             )
+
+
+def clear_failed_conversions() -> None:
+    """Make notes whose conversion failed eligible again (after the settings change)."""
+    with _db(write=True) as con:
+        con.execute("DELETE FROM conversion_state WHERE status = 'failed'")

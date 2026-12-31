@@ -5,11 +5,12 @@ import datetime as dt
 import logging
 import sqlite3
 
-from . import nutrition
+from . import nutrition, settings
 from .config import CFG
 from .llm import chat_json
 from .llm import LLMError
 from .markdown_io import render
+from .settings import Routing
 from .schema import NUTRIENTS, Converted, Extracted, IngGroup, NutriResult, Recipe
 from .validate import Issue, errors, validate_text
 from .units import finalize, fmt
@@ -62,7 +63,7 @@ NUTRI_SYSTEM = """You are a nutrition estimator. For each ingredient line give t
 Skip nothing; for 'to taste' items give zeros except salt (assume 0.5 g salt for the whole recipe)."""
 
 
-def build_recipe(ex: Extracted, source: str, *, include_nutrition: bool = True) -> Recipe:
+def build_recipe(ex: Extracted, source: str, *, include_nutrition: bool = True, route: Routing | None = None) -> Recipe:
     groups = [
         IngGroup(title=g.title.strip(), items=[
             finalize(item, small_solids_in_tbsp=source == "generated") for item in g.ingredients
@@ -88,7 +89,7 @@ def build_recipe(ex: Extracted, source: str, *, include_nutrition: bool = True) 
     if source == "generated":
         calculate_nutrition(r)
     else:
-        r.nutrition = estimate_nutrition(r)
+        r.nutrition = estimate_nutrition(r, route)
     return r
 
 
@@ -114,7 +115,7 @@ def calculate_nutrition(r: Recipe) -> None:
         r.notes.append("Nutrition excludes ingredients added to taste.")
 
 
-def estimate_nutrition(r: Recipe) -> dict[str, float]:
+def estimate_nutrition(r: Recipe, route: Routing | None = None) -> dict[str, float]:
     items = [i for g in r.groups for i in g.items]
     if any(i.quantity is None and i.unit not in ("to taste", "pinch") for i in items):
         return {}  # an amount is missing: any total would be made up
@@ -126,7 +127,8 @@ def estimate_nutrition(r: Recipe) -> dict[str, float]:
     if not lines:
         return {}
     prompt = f"Recipe: {r.title}\nIngredients:\n" + "\n".join(lines)
-    res = chat_json(NutriResult, NUTRI_SYSTEM, prompt, temperature=0)
+    route = route or settings.routing()
+    res = chat_json(NutriResult, NUTRI_SYSTEM, prompt, temperature=0, backend=route.nutrition)
     totals = {k: sum(max(getattr(it, k), 0) for it in res.items) for k in NUTRIENTS}
     per = {k: v / r.servings for k, v in totals.items()}
     return {k: (round(v) if k == "kcal" else round(v, 1)) for k, v in per.items()}
@@ -146,18 +148,20 @@ def _check(ex: Converted, text: str) -> tuple[Recipe, list[Issue]]:
     return r, validate_text(render(r), original=text, step_quotes=ex.step_sources)
 
 
-def convert_text(text: str, filename: str) -> Recipe | None:
+def convert_text(text: str, filename: str, route: Routing | None = None) -> Recipe | None:
     """Extract, check against the contract, retry once with the errors, then try the fallback backend."""
     user = f"{_lang()}\nFile name: {filename}\n\n--- NOTE START ---\n{text}\n--- NOTE END ---"
-    backends = list(dict.fromkeys(b for b in (CFG.llm_backend, CFG.convert_fallback) if b))
+    route = route or settings.routing()
     issues: list[Issue] = []
-    for backend in backends:
+    backend_error: LLMError | None = None
+    for backend in route.conversion:
         prompt = user
         for attempt in (1, 2):
             try:
                 ex = chat_json(Converted, EXTRACT_SYSTEM, prompt, temperature=0, backend=backend)
             except LLMError as e:
-                issues = [Issue("LLM", "error", f"{backend}: {e}")]
+                backend_error = e
+                issues = [Issue("LLM", "error", str(e))]
                 break
             if not ex.is_recipe or not ex.ingredient_groups:
                 return None  # steps may be empty: an ingredients-only note is kept as one, never given made-up steps
@@ -167,10 +171,12 @@ def convert_text(text: str, filename: str) -> Recipe | None:
                     logging.getLogger(__name__).info("%s: %s", filename, i)
                 r.source = ""
                 if r.groups:
-                    r.nutrition = estimate_nutrition(r)
+                    r.nutrition = estimate_nutrition(r, route)
                 return r
             logging.getLogger(__name__).warning("%s: %s attempt %d failed: %s", filename, backend, attempt,
                                                 "; ".join(str(i) for i in errors(issues)))
             prompt = (user + "\n\nYour previous answer broke these rules. Fix exactly these and change nothing else:\n"
                       + "\n".join(f"- {i.message}" for i in errors(issues)))
+    if backend_error is not None:
+        raise backend_error  # a backend failure is not a verdict on the note: it stays retryable
     raise ConversionRejected(issues)

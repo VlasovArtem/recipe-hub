@@ -12,7 +12,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import index, translations
+from . import index, settings, translations
 from .config import CFG
 from .markdown_io import render
 from .pipeline import ConversionRejected, convert_text
@@ -108,15 +108,18 @@ def convert_file(p: Path) -> None:
         return
     event(f"Converting “{key}”…")
     t0 = time.time()
+    route = settings.routing()  # one route per note; saving settings meanwhile does not change this run
     try:
-        recipe = convert_text(text, p.stem)
+        recipe = convert_text(text, p.stem, route)
     except ConversionRejected as e:  # checked and refused: retrying the same text would only repeat it
         index.set_conversion_state(key, {"hash": digest, "status": "rejected", "fails": 3,
                                          "error": str(e)})
         event(f"Rejected “{key}”: {str(e)[:200]}")
         return
     except Exception as e:  # keep the loop alive
-        fails = prev.get("fails", 0) + 1 if prev.get("hash") == digest else 1
+        # Saving settings clears failed notes while a call runs: count from the stored state, not from `prev`.
+        current = index.get_conversion_state(key) or {}
+        fails = current.get("fails", 0) + 1 if current.get("hash") == digest else 1
         index.set_conversion_state(key, {"hash": digest, "status": "failed", "fails": fails, "error": str(e)[:300]})
         event(f"Failed “{key}” ({fails}/3): {str(e)[:120]}")
         return
@@ -140,7 +143,7 @@ def convert_file(p: Path) -> None:
     index.set_conversion_state(key, None)
     if CFG.auto_translate:
         try:
-            translations.translate_and_save(recipe, "ru")
+            translations.translate_and_save(recipe, "ru", route=route)
         except Exception as e:
             log.warning("Auto-translation failed for %s: %s", key, e)
     event(f"Converted “{key}” in {time.time() - t0:.0f}s")

@@ -7,7 +7,7 @@
   python -m recipehub ask "REQUEST"    preview a generated recipe in the terminal
   python -m recipehub evaluate ...    check local drafts on a fixed set of requests
   python -m recipehub nutrition ...    per-ingredient nutrition facts (see: nutrition --help)
-  python -m recipehub translate [--to ru] [--backend ollama|claude|agy] [--model M] [--batch 5] [--workers 1] [--limit N] [--force]
+  python -m recipehub translate [--to ru] [--backend ollama|claude|codex|agy] [--model M] [--batch 5] [--workers 1] [--limit N] [--force]
 """
 import sys
 
@@ -57,6 +57,7 @@ def main():
         from .evaluation import main as evaluate
         sys.exit(evaluate(sys.argv[2:]))
     elif cmd == "ask" and len(sys.argv) > 2:
+        from . import settings
         from .generator import ask
         from .llm import LLMError
         from .markdown_io import render
@@ -64,12 +65,13 @@ def main():
         message = " ".join(sys.argv[2:]).strip()
         if not message or len(message) > 4000:
             sys.exit("Enter a recipe request of 1–4000 characters.")
-        print("Drafting with Ollama…", file=sys.stderr, flush=True)
+        route = settings.routing()
+        print(f"Drafting with {settings.label(route.drafts)}…", file=sys.stderr, flush=True)
         try:
             recipe, reviewer = ask(message, lambda stage, model: print(
                 f"Reviewing with {model}…" if stage == "reviewing" else "Looking up nutrition…",
                 file=sys.stderr, flush=True,
-            ))
+            ), route)
         except LLMError as error:
             sys.exit(str(error))
         if reviewer:
@@ -90,12 +92,11 @@ def run_translate(argv: list[str] | None = None) -> int:
     import argparse
     import time
     from concurrent.futures import ThreadPoolExecutor, as_completed
-    from . import index, translations
-    from .config import CFG
+    from . import index, settings, translations
 
     parser = argparse.ArgumentParser(prog="python -m recipehub translate")
     parser.add_argument("--to", default="ru", help="Target language code (default: ru)")
-    parser.add_argument("--backend", default=None, choices=["ollama", "claude", "agy"], help="LLM backend")
+    parser.add_argument("--backend", default=None, choices=["ollama", "claude", "codex", "agy"], help="LLM backend")
     parser.add_argument("--model", default=None, help="LLM model override")
     parser.add_argument("--batch", type=int, default=5, help="Recipes per batch (min 1)")
     parser.add_argument("--workers", type=int, default=1, help="Parallel worker threads (min 1)")
@@ -106,8 +107,9 @@ def run_translate(argv: list[str] | None = None) -> int:
     batch_size = max(1, args.batch)
     workers = max(1, args.workers)
     target_lang = args.to
-    backend = args.backend or CFG.translate_backend
-    model = args.model or (CFG.translate_model or None)
+    route = settings.routing()  # an explicit --backend wins over saved settings and .env
+    backend = args.backend
+    model = args.model
 
     t0 = time.perf_counter()
     recipes, _ = index.list_all_recipes(sync_first=True)
@@ -147,6 +149,7 @@ def run_translate(argv: list[str] | None = None) -> int:
             backend=backend,
             model=model,
             batch_size=len(chunk_recipes),
+            route=route,
         )
         saved = []
         for (r, p, h), (_, data) in zip(chunk, chunk_results):
