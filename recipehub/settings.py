@@ -34,6 +34,18 @@ class Routing:
     nutrition: str = "ollama"
     translation: str = "ollama"
     check_enabled: bool = False
+    models: tuple = ()
+
+    def model_for(self, backend: str) -> str:
+        return ""  # stub: not implemented yet
+
+
+def valid_model(name) -> bool:
+    return False  # stub: not implemented yet
+
+
+def name_label(backend: str, model: str) -> str:
+    return ""  # stub: not implemented yet
 
 
 def _path():
@@ -55,7 +67,7 @@ def load() -> dict | None:
     return {"mode": data["mode"], "provider": data["provider"]}
 
 
-def save(mode: str, provider: str) -> None:
+def save(mode: str, provider: str, models: dict | None = None) -> None:
     """Write the settings whole or not at all; OSError propagates with nothing changed."""
     if not _valid(mode, provider):
         raise ValueError("Unknown mode or provider.")
