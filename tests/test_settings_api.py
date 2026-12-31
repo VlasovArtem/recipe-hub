@@ -20,6 +20,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from recipehub import generator, index, llm, server, settings  # noqa: E402
 from recipehub.config import CFG  # noqa: E402
+from tests.auth_helpers import login, signup  # noqa: E402
 
 KEYS = {"mode", "provider", "source", "providers", "effective", "check_enabled"}
 EFFECTIVE = {"drafts", "conversion", "translation", "check"}
@@ -47,7 +48,7 @@ def env(available=True, **cfg):
         index.reset_init_cache()
         _file().unlink(missing_ok=True)
         try:
-            yield TestClient(server.app)
+            yield signup(TestClient(server.app))
         finally:
             index.reset_init_cache()
 
@@ -97,7 +98,7 @@ def test_settings_saved_applies_without_restart():
         route = settings.routing()
         assert route.source == "saved" and route.mode == "local_verify" and route.provider == "claude"
         assert route.check_enabled is True
-        body = TestClient(server.app).get("/api/settings").json()
+        body = login(TestClient(server.app)).get("/api/settings").json()
         assert body["source"] == "saved" and body["mode"] == "local_verify" and body["provider"] == "claude"
         assert body["check_enabled"] is True
         assert body["effective"]["drafts"] == "ollama"
