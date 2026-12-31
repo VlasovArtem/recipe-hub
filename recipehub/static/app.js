@@ -54,6 +54,9 @@ const I18N = {
     model_runs: label => `Runs on ${label}`,
     model_checks: label => `Checked by ${label}`,
     model_working: label => `Working with ${label}…`,
+    model_changed: label => `The model changed to ${label}. Check it and click again.`,
+    draft_local: label => `Drafting on this Mac with ${label}. The local model can take a few minutes.`,
+    draft_cloud: label => `Drafting with ${label}. This can take a few minutes.`,
     add_recipe: 'Add a recipe',
     add_title: 'Title',
     add_course: 'Course',
@@ -172,6 +175,9 @@ const I18N = {
     model_runs: label => `Выполняет ${label}`,
     model_checks: label => `Проверяет ${label}`,
     model_working: label => `Работает ${label}…`,
+    model_changed: label => `Модель изменилась на ${label}. Проверьте и нажмите ещё раз.`,
+    draft_local: label => `Черновик создаётся на этом Mac: ${label}. Локальной модели может потребоваться несколько минут.`,
+    draft_cloud: label => `Черновик создаётся: ${label}. Это может занять несколько минут.`,
     add_recipe: 'Добавить рецепт',
     add_title: 'Название',
     add_course: 'Раздел',
@@ -819,17 +825,40 @@ function bindTranslationBanner(r) {
   const btn = $('#tr-now');
   if (!btn || !r.path) return;
   let label = '';
+  let line = null;
   api('/api/ask').then(settings => {
     const banner = $('#tr-banner');
     if (!banner || !btn.isConnected || !settings.translation) return;
     label = settings.translation;
-    const line = document.createElement('span');
+    line = document.createElement('span');
     line.className = 'muted small model-line';
     line.textContent = t('model_runs', label);
     banner.appendChild(line);
   }).catch(() => { /* the button still works without the label */ });
   btn.onclick = async () => {
     btn.disabled = true;
+    if (label) {
+      // Bind the shown route to the submission: settings may have changed in another tab.
+      try {
+        const fresh = (await api('/api/ask')).translation;
+        if (fresh && fresh !== label) {
+          label = fresh;
+          if (line) line.textContent = t('model_runs', label);
+          else {
+            line = document.createElement('span');
+            line.className = 'muted small model-line';
+            line.textContent = t('model_runs', label);
+            $('#tr-banner')?.appendChild(line);
+          }
+          btn.disabled = false;
+          const note = document.createElement('span');
+          note.className = 'err small';
+          note.textContent = t('model_changed', label);
+          $('#tr-banner')?.appendChild(note);
+          return;
+        }
+      } catch { /* fall through; the server still resolves its own route */ }
+    }
     btn.innerHTML = `<span class="spin"></span> ${esc(label ? t('model_working', label) : t('tr_working'))}`;
     try {
       await api('/api/recipe/translate', { path: r.path, lang: 'ru' });
@@ -2271,6 +2300,7 @@ async function showGenerator() {
     const line = $('#ideas-model');
     line.textContent = t('model_runs', ideasLabel);
     line.hidden = false;
+    if (gen.ideas) drawIdeas();
     const parts = [];
     if (!settings.ideas_local) parts.push(`${settings.ideas} writes the dish drafts in the cloud and receives your pantry and wishes.`);
     if (settings.cloud_review.length) parts.push(`Recipe review may send your request and draft to ${settings.cloud_review.join(', ')}.`);
@@ -2310,11 +2340,24 @@ async function showGenerator() {
     return () => clearInterval(iv);
   }
 
+  // Re-read the ideas route at submit; if it changed, refresh the labels and ask for another click.
+  const ideasRouteChanged = async () => {
+    try {
+      const fresh = (await api('/api/ask')).ideas;
+      if (!fresh || fresh === ideasLabel) return false;
+      ideasLabel = fresh;
+      const line = $('#ideas-model');
+      if (line) { line.textContent = t('model_runs', fresh); line.hidden = false; }
+      if (gen.ideas) drawIdeas();
+      out.insertAdjacentHTML('afterbegin', `<p class="err">${esc(t('model_changed', fresh))}</p>`);
+      return true;
+    } catch { return false; }
+  };
   const drawIdeas = () => {
     out.innerHTML = '<div class="ideas">' + gen.ideas.map((d, i) => `<button class="card idea" data-i="${i}">
       <div><h3>${esc(d.title)}</h3><div>${esc(d.summary)}</div>
       <p class="muted small">${d.minutes} min · uses ${esc(d.uses.join(', '))}${d.extra_needed.length ? `<br>also needs: ${esc(d.extra_needed.join(', '))}` : ''}</p></div>
-      <span class="chip sm" style="align-self:flex-start">Write this recipe</span></button>`).join('') + '</div>';
+      <span class="chip sm" style="align-self:flex-start">Write this recipe</span>${ideasLabel ? `<span class="muted small model-line">${esc(t('model_runs', ideasLabel))}</span>` : ''}</button>`).join('') + '</div>';
   };
   if (gen.ideas) drawIdeas();
 
@@ -2355,6 +2398,7 @@ async function showGenerator() {
     const body = read();
     if (!body.items.length) { out.innerHTML = '<p class="err">Add a few ingredients first.</p>'; return; }
     $('#go').disabled = true;
+    if (await ideasRouteChanged()) { $('#go').disabled = false; return; }
     const stopWait = startWait(ideasLabel ? esc(t('model_working', ideasLabel)) + ' (bigger models can take a minute)' : 'Thinking of dishes… (bigger models can take a minute)');
     try { gen.ideas = (await api('/api/ideas', { ...body, language: getLang() })).ideas; stopWait(); drawIdeas(); }
     catch (e) { stopWait(); out.innerHTML = `<p class="err">${esc(e.message)}</p>`; }
@@ -2365,6 +2409,7 @@ async function showGenerator() {
     if (!card) return;
     const idea = gen.ideas[+card.dataset.i];
     const body = { ...read(), idea };
+    if (await ideasRouteChanged()) return;
     const stopWait = startWait(`Starting “${esc(idea.title)}”…${ideasLabel ? ' ' + esc(t('model_working', ideasLabel)) : ''}`);
     try {
       const { id } = await api('/api/drafts/from-idea', { ...body, language: getLang() });
@@ -2415,9 +2460,7 @@ async function showAsk() {
   // Drafting text comes from the job (the backend it started with), not from the page-load settings.
   const draftingText = job => !job?.drafting
     ? 'Drafting. This can take a few minutes.'
-    : job.drafting_local
-      ? `Drafting on this Mac with ${job.drafting}. The local model can take a few minutes.`
-      : `Drafting with ${job.drafting}. This can take a few minutes.`;
+    : job.drafting_local ? t('draft_local', job.drafting) : t('draft_cloud', job.drafting);
   async function poll(id) {
     const stages = {
       nutrition: 'Looking up ingredient nutrition…',
@@ -2473,10 +2516,11 @@ async function showAsk() {
     const where = settings.drafting_local
       ? `${settings.drafting} generates the recipe on this Mac.`
       : `${settings.drafting} generates the recipe in the cloud and receives your request.`;
+    const order = settings.reviewers.length ? ` Reviewed by ${settings.reviewers.join(', ')}, in that order.` : '';
     const cloud = settings.cloud_review.length
-      ? ` Review may send your request and draft to ${settings.cloud_review.join(', ')} in that order.`
+      ? `${order} Review may send your request and draft to ${settings.cloud_review.join(', ')}.`
       : settings.review
-        ? (settings.reviewers.length ? ` Reviewed locally by ${settings.reviewers.join(', ')}.` : ' No reviewer is configured.')
+        ? (settings.reviewers.length ? order : ' No reviewer is configured.')
         : ' Review is off.';
     review.textContent = where + cloud;
     if (existing) await poll(existing);
@@ -2915,7 +2959,7 @@ async function showDraft(id) {
         if (job.stage === 'done') { draft = await api(url); break; }
         loading.textContent = job.stage === 'validating' ? 'Validating recipe…'
           : job.reviewer ? `Reviewing with ${job.reviewer}…`
-          : job.drafting ? (job.drafting_local ? `Drafting on this Mac with ${job.drafting}…` : `Drafting recipe with ${job.drafting}…`) : 'Drafting recipe…';
+          : job.drafting ? t('model_working', job.drafting) : 'Drafting recipe…';
         await new Promise(resolve => setTimeout(resolve, 2000));
       }
     }
