@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import patch
@@ -111,6 +112,14 @@ def _answer(title: str, user: str) -> dict:
     raise AssertionError(title)
 
 
+class _Calls(list):
+    """(backend, schema title) per model call; `models` holds the model each call was given."""
+
+    def __init__(self):
+        super().__init__()
+        self.models: list = []
+
+
 @contextmanager
 def sandbox(fail=None, **cfg):
     """Stubbed model backends that record (backend, schema title); CFG fields set to a neutral base."""
@@ -119,11 +128,12 @@ def sandbox(fail=None, **cfg):
                 recipe_review_model="", recipe_think=False, recipe_nutrition_fetch=False, auto_translate=False)
     base.update(cfg)
     fail = fail or {}
-    calls: list[tuple[str, str]] = []
+    calls = _Calls()
 
     def stub(name):
         def call(schema, system, user, *args, **kwargs):
             calls.append((name, schema["title"]))
+            calls.models.append(kwargs.get("model"))
             if name in fail:
                 error = fail[name]
                 raise error() if callable(error) else error
@@ -381,9 +391,216 @@ def test_deeply_nested_settings_fall_back():
 def test_explicit_backend_checks_saved_mode_model():
     with sandbox(translate_backend="claude", translate_model="haiku"):
         settings.save("local", "claude")
-        assert translations.resolve_backend("ollama", None)[1] is None
-        assert translations.resolve_backend("claude", None)[1] == "haiku"
+        assert translations.resolve_backend("ollama", None)[1] == CFG.model
+        assert translations.resolve_backend("claude", None)[1] == CFG.claude_model
         assert translations.resolve_backend("ollama", "m")[1] == "m"
+
+
+def _env_model(backend):
+    return {"ollama": CFG.model, "claude": CFG.claude_model, "codex": CFG.codex_model,
+            "agy": CFG.agy_model}[backend]
+
+
+def _saved_file():
+    return json.loads(_settings_file().read_text(encoding="utf-8"))
+
+
+def _saved_models():
+    return _saved_file().get("models")
+
+
+def test_saved_model_reaches_each_cli():
+    from recipehub.schema import Ideas
+
+    seen = []
+
+    def run(cmd, **kwargs):
+        seen.append(list(cmd))
+        if "--output-last-message" in cmd:
+            Path(cmd[cmd.index("--output-last-message") + 1]).write_text(json.dumps(IDEAS), encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if "--output-format" in cmd and "stream-json" in cmd:
+            line = json.dumps({"event": "result", "result": {"status": "SUCCESS", "structured_output": IDEAS}})
+            return subprocess.CompletedProcess(cmd, 0, line + "\n", "")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"structured_output": IDEAS}), "")
+
+    class Reply:
+        status_code = 200
+        text = ""
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"message": {"content": json.dumps(IDEAS)}}
+
+    payloads = []
+
+    def post(url, json=None, **kwargs):  # noqa: A002
+        payloads.append(json)
+        return Reply()
+
+    defaults = {"claude": CFG.claude_model, "codex": CFG.codex_model, "agy": CFG.agy_model}
+    with isolated(), patch.object(llm.subprocess, "run", side_effect=run), patch.object(llm.httpx, "post", post):
+        for backend in ("claude", "codex", "agy"):
+            for model, expected in (("m-x", "m-x"), (None, defaults[backend])):
+                seen.clear()
+                llm.chat_json(Ideas, "system", "user", backend=backend, model=model, retries=0)
+                assert len(seen) == 1, backend
+                cmd = seen[0]
+                assert cmd[cmd.index("--model") + 1] == expected, (backend, model, cmd)
+        llm.chat_json(Ideas, "system", "user", backend="ollama", model="m-x", retries=0)
+        llm.chat_json(Ideas, "system", "user", backend="ollama", model=None, retries=0)
+        assert [p["model"] for p in payloads] == ["m-x", CFG.model]
+
+
+def _run_flows():
+    _try(pipeline.convert_text, SOURCE, "Pancakes")
+    _try(manual.convert, *_manual_args())
+    _try(generator.ideas, ["flour", "milk"], 2, None, "")
+    _try(generator.pantry_draft, ["flour", "milk"], IDEA, 2, "")
+    _try(translations.translate_recipe, RECIPE, "ru")
+    _try(generator.ask, "Pancakes for 4", _stage)
+    improved = _try(generator.draft_improvement, "Make it lighter")
+    if improved is not None:
+        _try(generator.review_draft, improved, "Make it lighter", _stage)
+
+
+def test_each_flow_passes_model():
+    with sandbox() as calls:
+        settings.save("remote", "claude", models={"claude": "opus"})
+        _run_flows()
+        assert ALL_TASKS <= {title for _, title in calls}, calls
+        assert set(calls.models) == {"opus"}, list(zip(calls, calls.models))
+    with sandbox(recipe_review=True, recipe_review_model="rev-local") as calls:
+        settings.save("local", "claude", models={"ollama": "big-local"})
+        _run_flows()
+        assert ALL_TASKS <= {title for _, title in calls}, calls
+        for (backend, title), model in zip(calls, calls.models):
+            expected = "rev-local" if title.startswith("Reviewed") else "big-local"
+            assert backend == "ollama" and model == expected, (backend, title, model)
+
+
+def test_saved_model_beats_translate_model():
+    with sandbox(translate_model="tm"):
+        settings.save("local", "claude", models={"ollama": "sv", "claude": "op"})
+        assert translations.resolve_backend(None, None) == ("ollama", "sv")
+        assert translations.resolve_backend(None, "cli-m") == ("ollama", "cli-m")
+        assert translations.resolve_backend("claude", None) == ("claude", "op")
+
+
+def test_env_translate_model_never_reaches_cloud_cli():
+    with sandbox(translate_model="tm", translate_backend="claude"):
+        assert translations.resolve_backend(None, None) == ("claude", CFG.claude_model)
+        settings.save("remote", "claude")
+        assert translations.resolve_backend(None, None) == ("claude", CFG.claude_model)
+        settings.save("local", "claude")
+        assert translations.resolve_backend(None, None) == ("ollama", CFG.model)
+
+
+def test_reviewer_label_shows_saved_model():
+    with sandbox():
+        settings.save("remote", "codex")
+        assert generator.reviewers_for(settings.routing()) == {"codex": f"Codex ({CFG.codex_model})"}
+        settings.save("remote", "codex", models={"codex": "gpt-x"})
+        assert generator.reviewers_for(settings.routing()) == {"codex": "Codex (gpt-x)"}
+
+
+def test_models_kept_across_provider_and_mode_switch():
+    with sandbox():
+        settings.save("remote", "claude", models={"claude": "opus"})
+        assert _saved_models() == {"claude": "opus"}
+        settings.save("remote", "codex", models={"codex": "gpt-x"})
+        assert _saved_models() == {"claude": "opus", "codex": "gpt-x"}
+        settings.save("remote", "claude")
+        assert _saved_models() == {"claude": "opus", "codex": "gpt-x"}
+        assert settings.routing().model_for("claude") == "opus"
+        settings.save("local", "claude")
+        route = settings.routing()
+        assert route.drafts == "ollama" and route.model_for("ollama") == CFG.model
+        assert _saved_models() == {"claude": "opus", "codex": "gpt-x"}
+        settings.save("remote", "claude")
+        assert settings.routing().model_for("claude") == "opus"
+        assert settings.routing().model_for("codex") == "gpt-x"
+
+
+def test_old_settings_file_uses_env_models():
+    with sandbox():
+        _settings_file().parent.mkdir(parents=True, exist_ok=True)
+        for text in ('{"mode":"remote","provider":"claude"}',
+                     '{"mode":"remote","provider":"claude","models":{"claude":"-bad","codex":5}}',
+                     '{"mode":"remote","provider":"claude","models":[]}'):
+            _settings_file().write_text(text, encoding="utf-8")
+            route = settings.routing()
+            assert route.source == "saved" and route.mode == "remote" and route.provider == "claude", text
+            for backend in BACKENDS:
+                assert route.model_for(backend) == _env_model(backend), (text, backend)
+
+
+def test_interleaved_saves_keep_both():
+    with sandbox():
+        barrier = threading.Barrier(2, timeout=0.5)
+        original = settings.load
+
+        def load(*args, **kwargs):
+            snapshot = original(*args, **kwargs)  # read first, so both unlocked writers merge from the same state
+            try:
+                barrier.wait()
+            except threading.BrokenBarrierError:
+                pass  # the lock serialised the saves: the other thread never arrives
+            return snapshot
+
+        errors = []
+
+        def save(key):
+            try:
+                settings.save("remote", "claude", models={key: "m"})
+            except Exception as error:  # noqa: BLE001
+                errors.append(error)
+
+        with patch.object(settings, "load", load):
+            threads = [threading.Thread(target=save, args=(key,)) for key in ("claude", "codex")]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10)
+        assert not errors, errors
+        assert _saved_models() == {"claude": "m", "codex": "m"}
+
+
+def test_save_does_not_erase_models_when_read_fails():
+    with sandbox():
+        settings.save("remote", "claude", models={"claude": "opus"})
+        before = _settings_file().read_bytes()
+        real = type(_settings_file()).read_text
+
+        def broken(self, *args, **kwargs):
+            if self == _settings_file():
+                raise PermissionError("denied")
+            return real(self, *args, **kwargs)
+
+        with patch.object(type(_settings_file()), "read_text", broken):
+            try:
+                settings.save("remote", "codex")
+            except OSError:
+                pass
+            else:
+                raise AssertionError("save should propagate the read error")
+        assert _settings_file().read_bytes() == before
+
+
+def test_rejected_check_model_named():
+    fail = {"codex": llm.LLMError("Codex exited 1: unknown model gpt-x")}
+    with sandbox(fail=fail) as calls:
+        settings.save("local_verify", "codex", models={"codex": "gpt-x"})
+        draft = Extracted.model_validate(EXTRACTED)
+        try:
+            generator.review_draft(draft, "Pancakes for 4", _stage)
+        except llm.LLMError as error:
+            assert "Codex (gpt-x)" in str(error), str(error)
+        else:
+            raise AssertionError("a rejected check model must raise")
+        assert _backends(calls) == {"codex"}, calls
 
 
 def test_draft_action_maps_provider_failure_to_502():

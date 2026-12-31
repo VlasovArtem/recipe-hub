@@ -174,7 +174,7 @@ def test_ask_for_recipe():
 
     def fake_ollama(schema, system, prompt, temperature, think, **options):
         assert "ingredient_groups" in schema["properties"]
-        if options.get("model"):
+        if options.get("model") == "large-local-test":
             assert options["model"] == "large-local-test" and think is True
             calls.append(("ollama review", think))
             return corrected()
@@ -208,14 +208,14 @@ def test_ask_for_recipe():
             "notes": "Checked the preparation notes.",
         }}
 
-    def fake_codex(schema, system, prompt, timeout):
+    def fake_codex(schema, system, prompt, timeout, **kw):
         calls.append(("codex", None))
         assert '"metric_quantity":360.0' in prompt
         if codex_fails:
             raise llm.LLMError("Test Codex failure")
         return corrected()
 
-    def fake_agy(schema, system, prompt, timeout):
+    def fake_agy(schema, system, prompt, timeout, **kw):
         calls.append(("agy", None))
         if agy_fails:
             raise llm.LLMError("Test Antigravity failure")
