@@ -117,10 +117,8 @@ def convert_file(p: Path) -> None:
         event(f"Rejected “{key}”: {str(e)[:200]}")
         return
     except Exception as e:  # keep the loop alive
-        # Saving settings clears failed notes while a call runs: count from the stored state, not from `prev`.
-        current = index.get_conversion_state(key) or {}
-        fails = current.get("fails", 0) + 1 if current.get("hash") == digest else 1
-        index.set_conversion_state(key, {"hash": digest, "status": "failed", "fails": fails, "error": str(e)[:300]})
+        # Saving settings clears failed notes while a call runs: count in one write, not from `prev`.
+        fails = index.record_failed_conversion(key, digest, str(e))
         event(f"Failed “{key}” ({fails}/3): {str(e)[:120]}")
         return
     if recipe is None:

@@ -426,12 +426,13 @@ def _validate_and_assemble(
 def resolve_backend(backend: str | None, model: str | None, route: settings.Routing | None = None) -> tuple[str, str | None]:
     """An explicit backend wins. Otherwise the route decides; in a saved mode TRANSLATE_MODEL belongs to
     the backend `.env` names, so it only applies when that is the routed one."""
-    if backend:
-        return backend, model or (CFG.translate_model or None)
     route = route or settings.routing()
-    if model is None and (route.source == "env" or CFG.translate_backend == route.translation):
+    effective = backend or route.translation
+    # In env mode (or with an explicit --model) nothing to check; in a saved mode TRANSLATE_MODEL only
+    # applies to the backend `.env` names, whether the backend was routed or passed explicitly.
+    if model is None and (route.source == "env" or CFG.translate_backend == effective):
         model = CFG.translate_model or None
-    return route.translation, model
+    return effective, model
 
 
 def translate_recipe(

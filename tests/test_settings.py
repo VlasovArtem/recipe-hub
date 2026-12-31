@@ -28,7 +28,28 @@ SOURCE = """Grandma's pancakes
 2 cups flour, 1 1/2 cups milk, 2 eggs, 2 tbsp sugar, 1 tsp salt, 3 tbsp melted butter, 1 tbsp oil, pepper to taste
 Mix, rest 10 minutes, fry 2-3 min per side.
 """
-SETTINGS_FILE = CFG.state_file.parent / "settings.json"
+
+
+def _settings_file() -> Path:
+    return CFG.state_file.parent / "settings.json"
+
+
+@contextmanager
+def isolated():
+    """Point CFG at a temporary vault and state dir: another test module may have imported CFG first, with
+    the user's real paths, and changing os.environ later does not reload it."""
+    root = Path(tempfile.mkdtemp(dir=TMP))
+    recipes = root / "vault" / "Recipes"
+    paths = dict(vault_dir=root / "vault", recipes_dir=recipes, originals_dir=recipes / "_originals",
+                 pantry_note=root / "vault" / "Pantry.md", state_file=root / "state" / "state.json")
+    with ExitStack() as stack:
+        for key, value in paths.items():
+            stack.enter_context(patch.object(CFG, key, value))
+        index.reset_init_cache()
+        try:
+            yield root
+        finally:
+            index.reset_init_cache()
 BACKENDS = ("ollama", "claude", "codex", "agy")
 
 
@@ -109,8 +130,8 @@ def sandbox(fail=None, **cfg):
             return _answer(schema["title"], user)
         return call
 
-    SETTINGS_FILE.unlink(missing_ok=True)
     with ExitStack() as stack:
+        stack.enter_context(isolated())
         for key, value in base.items():
             stack.enter_context(patch.object(CFG, key, value))
         for module in (generator, pipeline, manual, translations):
@@ -119,10 +140,7 @@ def sandbox(fail=None, **cfg):
             stack.enter_context(patch.object(llm, "_" + name, stub(name)))
         stack.enter_context(patch.object(settings, "available", lambda provider: True))
         stack.enter_context(patch.object(nutrition, "DB_PATH", TMP / "test-nutrition.db"))
-        try:
-            yield calls
-        finally:
-            SETTINGS_FILE.unlink(missing_ok=True)
+        yield calls
 
 
 def _try(function, *args, **kwargs):
@@ -177,6 +195,7 @@ def test_local_mode_calls_only_ollama():
         titles = {title for _, title in calls}
         assert {"Converted", "Ideas", "TranslatedRecipeFields", "Extracted"} <= titles, calls
         assert _backends(calls) == {"ollama"}, calls
+        assert {"Converted", "Ideas", "TranslatedRecipeFields", "Extracted"} <= titles
 
 
 def test_local_without_review_model():
@@ -262,10 +281,10 @@ def test_evaluate_stays_ollama():
 
 def test_unreadable_settings_falls_back():
     with sandbox():
-        SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _settings_file().parent.mkdir(parents=True, exist_ok=True)
         for text in ("{not json", "", "[]", '{"mode":"x","provider":"claude"}',
                      '{"mode":"remote","provider":"gpt"}', '{"mode":"remote"}', '{"mode":1,"provider":"claude"}'):
-            SETTINGS_FILE.write_text(text, encoding="utf-8")
+            _settings_file().write_text(text, encoding="utf-8")
             route = settings.routing()
             assert route.source == "env", text
             assert route.mode is None and route.provider is None, text
@@ -291,29 +310,95 @@ def test_provider_failure_no_switch():
         assert _backends(calls) == {"claude"}, calls
 
 
-def test_backend_failure_keeps_note_retryable():
+def _seed_note():
     note = CFG.recipes_dir / "Retry Pancakes.md"
     note.parent.mkdir(parents=True, exist_ok=True)
     note.write_text(SOURCE, encoding="utf-8")
-    key = vault.rel(note)
-    index.set_conversion_state(key, None)
+    return note, vault.rel(note)
 
-    def save_then_fail():
-        settings.save("remote", "claude")  # the developer saves settings while the call is running
-        return llm.LLMError("Claude: not signed in")
 
+def test_backend_failure_keeps_note_retryable():
     with sandbox(fail={"claude": llm.LLMError("Claude: not signed in")}):
+        note, key = _seed_note()
         settings.save("remote", "claude")
         vault.convert_file(note)
         state = index.get_conversion_state(key)
         assert state and state["status"] == "failed" and state["fails"] == 1, state
         assert note.read_text(encoding="utf-8") == SOURCE
+
+    def save_then_fail():
+        settings.save("remote", "claude")  # the developer saves settings while the call is running
+        return llm.LLMError("Claude: not signed in")
+
     with sandbox(fail={"claude": save_then_fail}):
+        note, key = _seed_note()
         settings.save("remote", "claude")
         vault.convert_file(note)
         state = index.get_conversion_state(key)
         assert state and state["status"] == "failed" and state["fails"] == 1, state
-    index.set_conversion_state(key, None)
+
+
+def test_save_during_third_failure_restarts_count():
+    import hashlib
+    with sandbox(fail={"claude": llm.LLMError("Claude: not signed in")}):
+        note, key = _seed_note()
+        digest = hashlib.sha256(SOURCE.encode()).hexdigest()
+        index.set_conversion_state(key, {"hash": digest, "status": "failed", "fails": 2, "error": "x"})
+        real = index.get_conversion_state
+
+        def stale_read(path):  # the settings are saved after the failing call read its state
+            state = real(path)
+            settings.save("remote", "claude")
+            return state
+
+        with patch.object(index, "get_conversion_state", stale_read):
+            vault.convert_file(note)
+        state = real(key)
+        assert state and state["status"] == "failed" and state["fails"] == 1, state
+
+
+def test_manual_backend_failure_is_llm_error():
+    with sandbox(fail={"claude": llm.LLMError("Claude: not signed in")}) as calls:
+        settings.save("remote", "claude")
+        try:
+            manual.convert(*_manual_args())
+        except pipeline.ConversionRejected:
+            raise AssertionError("a backend failure is not a format rejection")
+        except llm.LLMError as error:
+            assert str(error).startswith("Claude"), str(error)
+        else:
+            raise AssertionError("manual entry must fail when the provider fails")
+        assert _backends(calls) == {"claude"}, calls
+
+
+def test_deeply_nested_settings_fall_back():
+    with sandbox():
+        _settings_file().parent.mkdir(parents=True, exist_ok=True)
+        _settings_file().write_text("[" * 200000, encoding="utf-8")
+        assert settings.routing().source == "env"
+
+
+def test_explicit_backend_checks_saved_mode_model():
+    with sandbox(translate_backend="claude", translate_model="haiku"):
+        settings.save("local", "claude")
+        assert translations.resolve_backend("ollama", None)[1] is None
+        assert translations.resolve_backend("claude", None)[1] == "haiku"
+        assert translations.resolve_backend("ollama", "m")[1] == "m"
+
+
+def test_draft_action_maps_provider_failure_to_502():
+    from fastapi import HTTPException
+    from recipehub import server
+
+    def fail():
+        raise llm.LLMError("Claude: timed out")
+
+    try:
+        server._draft_action(fail)
+    except HTTPException as error:
+        assert error.status_code == 502 and "Claude" in str(error.detail), (error.status_code, error.detail)
+    else:
+        raise AssertionError("a provider failure on approval must not be a generic 500")
 
 
 def test_adr_status_accepted():

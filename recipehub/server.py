@@ -405,10 +405,12 @@ def _run_request(request_id: str, message: str | AskIn | GenerateIn, original_re
         logging.getLogger(__name__).warning("Recipe request failed: %s", error)
         with _requests_lock:
             stage = _requests[request_id]["stage"]
-        drafter = settings.label(route.drafts)
+        # Pantry drafts (from an idea) run on the ideas backend; the other requests on the drafts backend.
+        drafter = settings.label(route.ideas if isinstance(message, GenerateIn) else route.drafts)
         details = {
             "drafting": f"{drafter} could not draft the recipe."
-                        + (" Check that the local model is running and try again." if route.drafts == "ollama" else ""),
+                        + (" Check that the local model is running and try again."
+                         if (route.ideas if isinstance(message, GenerateIn) else route.drafts) == "ollama" else ""),
             "reviewing": "Recipe review failed.",
             "validating": "Recipe validation failed.",
             "nutrition": "Recipe nutrition lookup failed.",
@@ -497,6 +499,8 @@ def _draft_action(action):
         raise HTTPException(404, str(error)) from error
     except drafts.Conflict as error:
         raise HTTPException(409, str(error)) from error
+    except LLMError as error:  # e.g. the provider failed while translating a Russian draft on approval
+        raise HTTPException(502, str(error)) from error
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
 

@@ -48,7 +48,7 @@ def load() -> dict | None:
     """The saved {mode, provider}, or None when the file is missing, unreadable or invalid."""
     try:
         data = json.loads(_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):  # deeply nested JSON raises RecursionError
         return None
     if not isinstance(data, dict) or not _valid(data.get("mode"), data.get("provider")):
         return None
