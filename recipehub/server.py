@@ -15,11 +15,11 @@ from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, StringConstraints, ValidationError
 
-from . import drafts, generator, index as recipe_index, manual, settings, translations, vault
+from . import accounts, drafts, generator, index as recipe_index, manual, settings, translations, vault
 from .config import CFG
 from .llm import LLMError
 from .pipeline import ConversionRejected, build_recipe
@@ -326,6 +326,96 @@ async def post_settings(request: Request):
     except OSError as error:
         raise HTTPException(500, f"Could not save the settings: {error}")
     return _settings_view()
+
+
+COOKIE = "rh_session"
+_DETAIL_SIGNUP = "Username must be 3-32 letters, digits, . _ -; password 8-128 characters."
+_DETAIL_LOGIN = "Wrong username or password."
+
+
+def _is_https(request: Request) -> bool:
+    forwarded = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    return forwarded == "https" or request.url.scheme == "https"
+
+
+def _set_session_cookie(response, token: str, request: Request) -> None:
+    response.set_cookie(COOKIE, token, httponly=True, samesite="lax", secure=_is_https(request),
+                        max_age=accounts.SESSION_SECONDS, path="/")
+
+
+def _unavailable() -> JSONResponse:
+    return JSONResponse({"detail": "Account store unavailable."}, status_code=500)
+
+
+async def _credentials(request: Request) -> tuple[object, object]:
+    try:
+        raw = json.loads(await request.body(), parse_constant=_reject_constant)
+    except (ValueError, RecursionError):
+        return None, None
+    if not isinstance(raw, dict):
+        return None, None
+    return raw.get("username"), raw.get("password")
+
+
+async def _start_session(request: Request, user_id: int, username: str, token: str | None = None) -> JSONResponse:
+    if token is None:
+        token = await run_in_threadpool(accounts.create_session, user_id)
+    response = JSONResponse({"username": username})
+    _set_session_cookie(response, token, request)
+    return response
+
+
+@app.post("/api/auth/signup")
+async def auth_signup(request: Request):
+    username, password = await _credentials(request)
+    if not accounts.valid_credentials(username, password):
+        return JSONResponse({"detail": _DETAIL_SIGNUP}, status_code=422)
+    try:
+        user_id, token = await run_in_threadpool(accounts.create_user_with_session, username, password)
+        return await _start_session(request, user_id, username, token)
+    except accounts.UsernameTaken:
+        return JSONResponse({"detail": "Username is taken."}, status_code=409)
+    except accounts.AccountsUnavailable:
+        return _unavailable()
+
+
+@app.post("/api/auth/login")
+async def auth_login(request: Request):
+    username, password = await _credentials(request)
+    try:
+        found = await run_in_threadpool(accounts.verify_login, username, password)
+        if found is None:
+            return JSONResponse({"detail": _DETAIL_LOGIN}, status_code=401)
+        return await _start_session(request, found[0], found[1])
+    except accounts.AccountsUnavailable:
+        return _unavailable()
+
+
+@app.post("/api/auth/logout")
+async def auth_logout(request: Request):
+    try:
+        await run_in_threadpool(accounts.delete_session, request.cookies.get(COOKIE))
+    except accounts.AccountsUnavailable:
+        return _unavailable()
+    response = JSONResponse({"ok": True})
+    response.delete_cookie(COOKIE, path="/")
+    return response
+
+
+@app.get("/api/auth/me")
+async def auth_me(request: Request):
+    try:
+        found = await run_in_threadpool(accounts.session_user, request.cookies.get(COOKIE))
+    except accounts.AccountsUnavailable:
+        return _unavailable()
+    if found is None:
+        return JSONResponse({"detail": "Login required."}, status_code=401)
+    return {"username": found[1]}
+
+
+@app.get("/api/health")
+def health():
+    return {"status": "ok"}
 
 
 @app.post("/api/scan")
