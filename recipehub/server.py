@@ -22,7 +22,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, StringConstraints, ValidationError
 
-from . import accounts, drafts, generator, index as recipe_index, manual, settings, translations, vault
+from . import accounts, drafts, generator, index as recipe_index, manual, model_choices, settings, translations, vault
 from .config import CFG
 from .llm import LLMError
 from .pipeline import ConversionRejected, build_recipe
@@ -331,6 +331,7 @@ def _settings_view() -> dict:
                       "translation": route.translation, "check": check},
         "check_enabled": route.check_enabled,
         "models": dict(route.models),
+        "defaults": {b: settings.Routing().model_for(b) for b in ("ollama", *settings.PROVIDERS)},
     }
 
 
@@ -343,6 +344,11 @@ class SettingsIn(BaseModel):
 @app.get("/api/settings")
 def get_settings():
     return _settings_view()
+
+
+@app.get("/api/settings/models")
+async def get_settings_models():
+    return await run_in_threadpool(model_choices.choices)
 
 
 @app.post("/api/settings")

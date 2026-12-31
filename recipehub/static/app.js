@@ -92,6 +92,10 @@ const I18N = {
     set_provider: 'Provider',
     set_unavailable: 'not installed',
     set_cloud: 'Note text is sent to the cloud service of the selected provider. This app has no login: anyone who can open it can change these settings.',
+    set_models: 'Models',
+    set_model_default: 'Default',
+    set_model_custom: 'Custom',
+    set_model_ollama: 'Local (Ollama)',
     set_save: 'Save',
     set_saved: 'Saved.',
     set_pick: 'Choose a mode and a provider.',
@@ -203,6 +207,10 @@ const I18N = {
     set_provider: 'Провайдер',
     set_unavailable: 'не установлен',
     set_cloud: 'Текст заметок отправляется в облачный сервис выбранного провайдера. В приложении нет входа: любой, кто может его открыть, может менять эти настройки.',
+    set_models: 'Модели',
+    set_model_default: 'По умолчанию',
+    set_model_custom: 'Свой вариант',
+    set_model_ollama: 'Локальная (Ollama)',
     set_save: 'Сохранить',
     set_saved: 'Сохранено.',
     set_pick: 'Выберите режим и провайдера.',
@@ -2611,6 +2619,8 @@ async function showSettings() {
   if (!loading.isConnected) return;
   const names = { claude: 'Claude', codex: 'Codex', agy: 'Gemini (agy)' };
   const modes = ['local', 'local_verify', 'remote'];
+  const backends = ['ollama', 'claude', 'codex', 'agy'];
+  let choices = {};
   const effective = e => `${t('set_now')}: ${esc(e.drafts)} · ${esc(e.conversion.join(', '))} · ${esc(e.translation)}`
     + (e.check.length ? ` · ✓ ${esc(e.check.join(', '))}` : '');
   app.innerHTML = `
@@ -2625,6 +2635,11 @@ async function showSettings() {
           ${data.providers.map(p => `<option value="${esc(p.id)}" ${data.provider === p.id ? 'selected' : ''}>${esc(names[p.id] || p.id)}${p.available ? '' : ` (${esc(t('set_unavailable'))})`}</option>`).join('')}
         </select>
       </label>
+      <fieldset class="set-group" id="set-models"><legend>${esc(t('set_models'))}</legend>
+        ${backends.map(b => `<div class="set-model-row"><span>${esc(b === 'ollama' ? t('set_model_ollama') : names[b])}</span>
+          <select data-backend="${esc(b)}"></select>
+          <input data-custom="${esc(b)}" maxlength="100" autocomplete="off" autocapitalize="none" spellcheck="false" hidden></div>`).join('')}
+      </fieldset>
       <p class="muted small" id="set-cloud" hidden>${esc(t('set_cloud'))}</p>
       <button class="btn" type="submit">${esc(t('set_save'))}</button>
       <p role="status" id="set-status" class="small"></p>
@@ -2635,8 +2650,45 @@ async function showSettings() {
   const picked = () => (form.querySelector('input[name="mode"]:checked') || {}).value;
   const cloud = mode => { $('#set-cloud').hidden = mode !== 'local_verify' && mode !== 'remote'; };
   cloud(picked());
+  const fillModels = (saved, keep) => {
+    for (const b of backends) {
+      const select = form.querySelector(`select[data-backend="${b}"]`);
+      const custom = form.querySelector(`input[data-custom="${b}"]`);
+      const list = Array.isArray(choices[b]) ? choices[b] : [];
+      const current = keep ? select.value : (saved[b] || '');
+      const text = keep ? custom.value : '';
+      const options = [['', `${t('set_model_default')} (${(data.defaults || {})[b] || ''})`]];
+      const extra = keep ? (current && current !== '__custom' ? current : '') : (saved[b] || '');
+      if (extra && !list.includes(extra)) options.push([extra, extra]);
+      list.forEach(m => options.push([m, m]));
+      options.push(['__custom', t('set_model_custom')]);
+      select.innerHTML = options.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join('');
+      select.value = options.some(o => o[0] === current) ? current : '';
+      custom.value = text;
+      custom.hidden = select.value !== '__custom';
+    }
+  };
+  fillModels(data.models || {}, false);
+  api('/api/settings/models').then(found => {
+    if (!form.isConnected || !found || typeof found !== 'object') return;
+    choices = found;
+    fillModels({}, true);
+  }).catch(() => {});
+  const modelsBody = () => {
+    const out = {};
+    for (const b of backends) {
+      const select = form.querySelector(`select[data-backend="${b}"]`);
+      out[b] = select.value === '__custom'
+        ? form.querySelector(`input[data-custom="${b}"]`).value.trim() : select.value;
+    }
+    return out;
+  };
   let saving = false;
-  form.onchange = () => {
+  form.onchange = e => {
+    if (e && e.target && e.target.matches && e.target.matches('select[data-backend]')) {
+      const custom = form.querySelector(`input[data-custom="${e.target.dataset.backend}"]`);
+      custom.hidden = e.target.value !== '__custom';
+    }
     cloud(picked());
     if (!saving) status.textContent = '';  // an old "Saved" no longer describes the form
   };
@@ -2651,11 +2703,13 @@ async function showSettings() {
     const controls = [...form.elements];
     controls.forEach(c => { c.disabled = true; });  // one save at a time, no edits while it is pending
     try {
-      const saved = await api('/api/settings', { mode, provider });
+      const saved = await api('/api/settings', { mode, provider, models: modelsBody() });
       if (!form.isConnected) return;
       const radio = form.querySelector(`input[name="mode"][value="${saved.mode}"]`);
       if (radio) radio.checked = true;
       $('#set-provider').value = saved.provider;
+      if (saved.defaults) data.defaults = saved.defaults;
+      fillModels(saved.models || {}, false);
       cloud(saved.mode);
       $('#set-env').hidden = saved.source === 'env';
       status.textContent = t('set_saved');
