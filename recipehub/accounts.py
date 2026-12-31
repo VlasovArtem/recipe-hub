@@ -220,12 +220,28 @@ def delete_session(token: str | None) -> None:
 
 
 def list_favorites(user_id: int) -> list[str]:
-    return []
+    with _db() as con:
+        rows = con.execute("SELECT path FROM favorites WHERE user_id = ? ORDER BY path", (user_id,)).fetchall()
+    return [r[0] for r in rows]
 
 
 def set_favorite(user_id: int, path: str, on: bool) -> None:
-    return None
+    with _db() as con:
+        if on:
+            con.execute("INSERT OR IGNORE INTO favorites(user_id, path, added_at) VALUES (?,?,?)",
+                        (user_id, path, _now()))
+        else:
+            con.execute("DELETE FROM favorites WHERE user_id = ? AND path = ?", (user_id, path))
 
 
 def import_favorites(user_id: int, paths: list[str]) -> None:
-    return None
+    now = _now()
+    with _db() as con:
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            con.executemany("INSERT OR IGNORE INTO favorites(user_id, path, added_at) VALUES (?,?,?)",
+                            [(user_id, p, now) for p in paths])
+            con.execute("COMMIT")
+        except BaseException:
+            con.execute("ROLLBACK")
+            raise

@@ -109,6 +109,8 @@ const I18N = {
     err_generic: 'Something went wrong. Try again.',
     logging_out: 'Logging out…',
     logout_failed: 'Could not log out. Check your connection and retry.',
+    fav_failed: 'Could not save the favorite.',
+    favorites_import_failed: 'Could not import your saved favorites. They stay on this device.',
     retry: 'Retry',
     convert_notes: 'Convert new notes now',
     background_job: 'Background job',
@@ -216,6 +218,8 @@ const I18N = {
     err_generic: 'Что-то пошло не так. Попробуйте ещё раз.',
     logging_out: 'Выход…',
     logout_failed: 'Не удалось выйти. Проверьте соединение и повторите.',
+    fav_failed: 'Не удалось сохранить избранное.',
+    favorites_import_failed: 'Не удалось импортировать избранное с этого устройства. Оно останется здесь.',
     retry: 'Повторить',
     convert_notes: 'Конвертировать заметки',
     background_job: 'Фоновая задача',
@@ -266,7 +270,11 @@ function t(key, ...args) {
 }
 
 const session = { user: null, epoch: 0 };
-function endSession() { session.epoch++; session.user = null; }
+const favs = { set: new Set(), queue: [], busy: false, redraw: () => {} };
+function endSession() {
+  session.epoch++; session.user = null;
+  favs.set = new Set(); favs.queue = []; favs.busy = false; favs.redraw = () => {};
+}
 
 async function api(path, body) {
   const ep = session.epoch;
@@ -863,7 +871,7 @@ function renderRecipe(r, { key = null, actions = '' } = {}) {
   app.innerHTML = `
     ${actions}
     ${translationBannerHtml(r)}
-    <h1 class="rtitle">${esc(r.title)}</h1>
+    <div class="rtitle-row"><h1 class="rtitle">${esc(r.title)}</h1>${r.path ? '<button type="button" class="fav-btn" id="recipe-fav"></button>' : ''}</div>
     ${r.description ? `<p class="lede">${esc(r.description)}</p>` : ''}
     <div class="meta">
       ${r.path ? `<button type="button" class="chip sm group-pill ${r.group ? 'active' : ''}" id="edit-group">${r.group ? esc(groupLabel(r.group)) : '+ Add group'}</button>` : (r.group ? `<span class="chip sm group-pill active">${esc(groupLabel(r.group))}</span>` : '')}
@@ -1119,12 +1127,105 @@ function renderRecipe(r, { key = null, actions = '' } = {}) {
 
 const PIZZA_DOUGH_PATH = 'Pizza/Dough/Pizza Dough Recipe';
 const currentRecipePath = path => path === '/pizza/dough' ? PIZZA_DOUGH_PATH : path;
-const getFavs = () => new Set(store.get('rh:favs', []).map(currentRecipePath));
+const getFavs = () => favs.set;
+
+function flash(msg) {
+  const old = $('#flash');
+  if (old) old.remove();
+  const el = document.createElement('p');
+  el.id = 'flash';
+  el.className = 'err small';
+  el.setAttribute('role', 'alert');
+  el.textContent = msg;
+  app.prepend(el);
+  setTimeout(() => el.remove(), 5000);
+}
+
+function dropLocalFav(path) {
+  const local = store.get('rh:favs', []);
+  if (!Array.isArray(local)) return;
+  const rest = local.filter(p => currentRecipePath(p) !== path);
+  if (rest.length !== local.length) store.set('rh:favs', rest);
+}
+
+async function importLocalFavs() {
+  const local = store.get('rh:favs', []);
+  const owner = store.get('rh:favs-owner', null);
+  const user = session.user;
+  if (!Array.isArray(local) || !local.length || !user || (owner && owner !== user)) return;
+  store.set('rh:favs-owner', user);
+  try {
+    const data = await api('/api/favorites/import', { paths: local });
+    localStorage.removeItem('rh:favs');
+    localStorage.removeItem('rh:favs-owner');
+    favs.set = new Set(data.paths);
+  } catch (e) {
+    flash(t('favorites_import_failed'));
+  }
+}
+
+async function loadFavs() {
+  try {
+    const data = await api('/api/favorites');
+    favs.set = new Set(data.paths);
+  } catch (e) {
+    favs.set = new Set();
+  }
+  importLocalFavs().then(() => favs.redraw(), () => {});
+}
+
+async function drainFavs() {
+  if (favs.busy) return;
+  favs.busy = true;
+  const ep = session.epoch;
+  try {
+    while (favs.queue.length && ep === session.epoch) {
+      const item = favs.queue.shift();
+      if (item.ep !== session.epoch) continue;
+      try {
+        const data = await api('/api/favorites', { path: item.path, favorite: item.on });
+        if (item.ep !== session.epoch) continue;
+        if (data.paths.includes(item.path)) favs.set.add(item.path); else favs.set.delete(item.path);
+      } catch (e) {
+        if (item.ep !== session.epoch) continue;
+        if (item.on) favs.set.delete(item.path); else favs.set.add(item.path);
+        favs.redraw();
+        flash(t('fav_failed'));
+      }
+    }
+  } finally {
+    if (ep === session.epoch) favs.busy = false;
+  }
+}
+
 function toggleFav(path) {
-  const s = getFavs();
-  if (s.has(path)) s.delete(path); else s.add(path);
-  store.set('rh:favs', [...s]);
-  return s.has(path);
+  const on = !favs.set.has(path);
+  if (on) favs.set.add(path); else favs.set.delete(path);
+  favs.redraw();
+  dropLocalFav(path);
+  favs.queue.push({ path, on, ep: session.epoch });
+  drainFavs();
+  return on;
+}
+
+function paintPizzaFav(btn, on) {
+  btn.textContent = on ? `★ ${t('saved')}` : `☆ ${t('save')}`;
+  btn.setAttribute('aria-pressed', String(on));
+}
+
+function paintFavBtn(btn, on) {
+  btn.textContent = on ? '★' : '☆';
+  btn.classList.toggle('on', on);
+  btn.setAttribute('aria-pressed', String(on));
+  btn.setAttribute('aria-label', on ? 'Unpin favorite' : 'Pin favorite');
+}
+
+function bindFavBtn(sel, path, paint = paintFavBtn) {
+  const btn = $(sel);
+  if (!btn || !path) return;
+  paint(btn, favs.set.has(path));
+  btn.onclick = () => { paint(btn, toggleFav(path)); };
+  favs.redraw = () => { const b = $(sel); if (b) paint(b, favs.set.has(path)); };
 }
 const getRecent = () => [...new Set(store.get('rh:recent', []).map(currentRecipePath))];
 function recordRecent(path) {
@@ -1145,6 +1246,8 @@ async function showRecipe(path) {
     else if (r.pizza) renderPizzaRecipe(r, { key: 'rh:r:' + path });
     else renderRecipe(r, { key: 'rh:r:' + path });
     bindRecipeImprovement(r);
+    if (r.pizza && r.path !== PIZZA_DOUGH_PATH) bindFavBtn('#pizza-fav', r.path, paintPizzaFav);
+    else bindFavBtn('#recipe-fav', r.path);
     Wake.on();
     window.scrollTo(0, 0);
   } catch (e) {
@@ -1298,7 +1401,7 @@ function renderPizzaRecipe(recipe, { key }) {
       <header class="pizza-title">
         <div class="pizza-title-top">
           <a href="#/pizza">‹ ${groupLabel('Pizza')}</a>
-          <button type="button" class="btn ghost sm" id="pizza-fav" aria-pressed="${fav}">${fav ? `★ ${t('saved')}` : `☆ ${t('save')}`}</button>
+          <button type="button" class="btn ghost sm fav-btn" id="pizza-fav" aria-pressed="${fav}">${fav ? `★ ${t('saved')}` : `☆ ${t('save')}`}</button>
         </div>
         <h2>${esc(recipe.title)}</h2>
         ${recipe.description ? `<p>${esc(recipe.description)}</p>` : ''}
@@ -1380,11 +1483,6 @@ function renderPizzaRecipe(recipe, { key }) {
   };
 
   form.oninput = drawIngredients;
-  $('#pizza-fav').onclick = e => {
-    const on = toggleFav(recipe.path);
-    e.currentTarget.textContent = on ? '★ Saved' : '☆ Save';
-    e.currentTarget.setAttribute('aria-pressed', String(on));
-  };
   app.onclick = e => {
     const timer = e.target.closest('.tbtn');
     if (timer) {
@@ -1423,7 +1521,10 @@ function renderPizzaDough(recipe) {
   app.innerHTML = `
     <article class="pizza-dough">
       <header class="pizza-title">
-        <a href="#/pizza">‹ Pizza</a>
+        <div class="pizza-title-top">
+          <a href="#/pizza">‹ Pizza</a>
+          <button type="button" class="fav-btn" id="recipe-fav"></button>
+        </div>
         <h2>${esc(recipe.title)}</h2>
         <p id="dough-ferment"></p>
       </header>
@@ -1935,6 +2036,7 @@ async function showList(section = '') {
   drawChips();
   if (!section) drawPending();
   draw();
+  favs.redraw = () => { drawChips(); draw(); };
 
   q.oninput = draw;
   sortSel.onchange = () => { sortBy = sortSel.value; draw(); };
@@ -1956,8 +2058,6 @@ async function showList(section = '') {
       e.preventDefault();
       e.stopPropagation();
       toggleFav(fb.dataset.fav);
-      drawChips();
-      draw();
       return;
     }
     const flt = e.target.closest('[data-flt]');
@@ -2837,6 +2937,7 @@ async function showDraft(id) {
 /* ---------------------------------------------------------------- router */
 
 function route() {
+  favs.redraw = () => {};
   app.onsubmit = null;
   teardownCookMode();
   Timers.closeSheet();
@@ -2939,6 +3040,7 @@ function showLogin() {
       authBusy = false;
       session.user = data.username;
       session.epoch++;
+      await loadFavs();
       route();
     } catch (ex) {
       authBusy = false;
@@ -2963,8 +3065,9 @@ if (langToggle) {
 }
 setLang(getLang());
 window.addEventListener('hashchange', route);
-api('/api/auth/me').then(me => {
+api('/api/auth/me').then(async me => {
   session.user = me.username;
+  await loadFavs();
   route();
 }).catch(e => {
   if (e.status === 401) showLogin();

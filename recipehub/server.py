@@ -443,6 +443,83 @@ async def auth_me(request: Request):
     return {"username": found[1]}
 
 
+PIZZA_DOUGH_PATH = "Pizza/Dough/Pizza Dough Recipe"
+_BAD_FAVORITE = {"detail": "Bad favorite."}
+
+
+async def _json_object(request: Request) -> dict:
+    try:
+        raw = json.loads(await request.body(), parse_constant=_reject_constant)
+    except (ValueError, RecursionError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+async def _favorites_reply(user_id: int) -> JSONResponse:
+    return JSONResponse({"paths": await run_in_threadpool(accounts.list_favorites, user_id)})
+
+
+@app.get("/api/favorites")
+async def get_favorites(request: Request):
+    try:
+        return await _favorites_reply(request.state.user[0])
+    except accounts.AccountsUnavailable:
+        return _unavailable()
+
+
+@app.post("/api/favorites")
+async def post_favorite(request: Request):
+    body = await _json_object(request)
+    path, favorite = body.get("path"), body.get("favorite")
+    if not isinstance(path, str) or not isinstance(favorite, bool):
+        return JSONResponse(_BAD_FAVORITE, status_code=422)
+    try:
+        vault.resolve(path)
+    except (ValueError, OSError):
+        return JSONResponse(_BAD_FAVORITE, status_code=422)
+    try:
+        await run_in_threadpool(accounts.set_favorite, request.state.user[0], path, favorite)
+        return await _favorites_reply(request.state.user[0])
+    except accounts.AccountsUnavailable:
+        return _unavailable()
+
+
+def _importable(paths: list) -> list[str]:
+    out: list[str] = []
+    for p in paths:
+        if not isinstance(p, str):
+            continue
+        if p in ("/pizza/dough", "pizza/dough"):
+            p = PIZZA_DOUGH_PATH
+        try:
+            ok = vault.resolve(p).is_file()
+        except (ValueError, OSError):
+            continue
+        if ok and p not in out:
+            out.append(p)
+    return out
+
+
+@app.post("/api/favorites/import")
+async def import_favorites(request: Request):
+    body = await _json_object(request)
+    paths = body.get("paths")
+    if not isinstance(paths, list):
+        return JSONResponse(_BAD_FAVORITE, status_code=422)
+    try:
+        if not CFG.recipes_dir.is_dir():
+            raise OSError("missing")
+        os.listdir(CFG.recipes_dir)
+    except OSError:
+        return JSONResponse({"detail": "Recipes folder unavailable."}, status_code=503)
+    keep = await run_in_threadpool(_importable, paths)
+    try:
+        await run_in_threadpool(accounts.import_favorites, request.state.user[0], keep)
+        return await _favorites_reply(request.state.user[0])
+    except accounts.AccountsUnavailable:
+        return _unavailable()
+
+
 @app.get("/api/health")
 def health():
     return {"status": "ok"}
