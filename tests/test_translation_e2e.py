@@ -25,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from fastapi.testclient import TestClient  # noqa: E402
 
 from recipehub import drafts, generator, index, translations  # noqa: E402
+from tests.auth_helpers import signup  # noqa: E402
 from recipehub.__main__ import run_translate  # noqa: E402
 from recipehub.markdown_io import parse, render  # noqa: E402
 from recipehub.schema import (  # noqa: E402
@@ -266,6 +267,7 @@ def main() -> None:
     index.rebuild()
 
     client = TestClient(app)
+    signup(client)
 
     with (
         patch("recipehub.translations.chat_json", side_effect=_fake_chat_json),

@@ -19,6 +19,7 @@ from recipehub import generator, pipeline, vault  # noqa: E402
 from recipehub.markdown_io import parse, render  # noqa: E402
 from recipehub.schema import Converted, Extracted, Ideas, ManualExtracted, NutriResult  # noqa: E402
 from recipehub.units import finalize  # noqa: E402
+from tests.auth_helpers import signup  # noqa: E402
 from recipehub.schema import RawIngredient  # noqa: E402
 
 SOURCE = """Grandma's pancakes
@@ -135,6 +136,7 @@ def test_convert_roundtrip_and_server():
     from recipehub.server import app
     app.state.no_watch = True
     with TestClient(app) as c:
+        signup(c)
         lst = c.get("/api/recipes").json()
         assert [x["title"] for x in lst["recipes"]] == ["Grandma's Pancakes"]
         assert lst["pending"] == ["Shopping"]
@@ -248,6 +250,7 @@ def test_ask_for_recipe():
         patch.object(nutrition, "DB_PATH", TMP / "test-nutrition.db"),
         TestClient(app) as client,
     ):
+        signup(client)
         assert client.post("/api/ask", json={"message": "  "}).status_code == 422
         with patch.object(llm.CFG, "recipe_review", False):
             job = wait_for_result(client, start(client))
@@ -415,6 +418,7 @@ def test_improve_saved_recipe():
 
     app.state.no_watch = True
     with TestClient(app) as client, patch.object(generator, "chat_json", side_effect=fake_improvement):
+        signup(client)
         with (
             patch.object(generator.CFG, "recipe_review", True),
             patch.object(generator, "reviewers", return_value={"ollama": "Local reviewer"}),
@@ -586,6 +590,7 @@ def test_manual_recipe():
 
     app.state.no_watch = True
     with TestClient(app) as c:
+        signup(c)
         assert "Breakfast" in c.get("/api/courses").json()["courses"]
         parsed = c.post("/api/ingredients/parse", json={"text": "250 g flour\n- 2 pcs eggs\nsome salt"}).json()["items"]
         assert [p["ok"] for p in parsed] == [True, True, False]

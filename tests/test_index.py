@@ -23,6 +23,7 @@ from recipehub import generator, index, vault  # noqa: E402
 from recipehub.config import CFG  # noqa: E402
 from recipehub.markdown_io import render  # noqa: E402
 from recipehub.schema import Ing, IngGroup, Recipe  # noqa: E402
+from tests.auth_helpers import signup  # noqa: E402
 
 
 def _make_recipe(
@@ -219,6 +220,7 @@ def test_scale_350_recipes_search_filters_and_similar():
     from recipehub.server import app
     app.state.no_watch = True
     with TestClient(app) as client:
+        signup(client)
         r = client.get("/api/recipes", params={"q": "vanilla", "tag": "french"}).json()
         assert r["total"] == 1
         assert r["recipes"][0]["title"] == "Crème Brûlée Special"
@@ -304,6 +306,7 @@ converted: '2026-12-05'
     index.sync()
     app.state.no_watch = True
     with TestClient(app) as client:
+        signup(client)
         data = client.get("/api/recipe", params={"path": "Pizza/Margherita Test"}).json()
         assert data["pizza"]["base_diameter_in"] == 12
         assert data["pizza"]["dough"] == "Pizza/Dough/Pizza Dough Recipe"

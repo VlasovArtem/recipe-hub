@@ -168,6 +168,10 @@ main { max-width: 1180px; margin: 0 auto; padding: 18px max(16px, env(safe-area-
   display: grid; place-items: center;
 }
 .fav-btn.on { color: #d9822b; }
+.rtitle-row { position: relative; padding-right: 46px; }
+.rtitle-row .fav-btn { top: 0; }
+.pizza-title-top .fav-btn { position: static; width: auto; height: auto; padding: 4px 10px; font-size: inherit; }
+.pizza-title-top .fav-btn#recipe-fav { width: 38px; height: 38px; padding: 0; font-size: 20px; }
 .tag { display: inline-block; font-size: 13px; color: var(--muted); margin-right: 8px; }
 .tag-link { background: none; border: 0; padding: 0; cursor: pointer; font-size: 13px; color: var(--accent); margin-right: 8px; }
 .tag-link:hover { text-decoration: underline; }
@@ -533,3 +537,9 @@ textarea { width: 100%; min-height: 170px; border-radius: 12px; border: 1px soli
 .set-group legend { padding: 0; margin-bottom: 6px; color: var(--muted); font-size: 14px; }
 .set-opt { display: flex; gap: 8px; align-items: flex-start; }
 #settings-form select { min-height: var(--tap); border-radius: 12px; border: 1px solid var(--line); background: var(--card); padding: 0 12px; font: inherit; color: inherit; }
+
+/* login view */
+.login { display: grid; gap: 12px; max-width: 360px; margin: 24px auto; }
+.login label { display: grid; gap: 6px; color: var(--muted); font-size: 14px; }
+.login input { min-height: var(--tap); border-radius: 12px; border: 1px solid var(--line); background: var(--card); padding: 0 12px; font: inherit; color: inherit; }
+.login .row { display: flex; gap: 8px; flex-wrap: wrap; }

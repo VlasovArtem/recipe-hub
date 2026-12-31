@@ -4,9 +4,12 @@ Run:  python -m recipehub.server
 """
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
+import posixpath
+import stat
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -15,11 +18,11 @@ from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, StringConstraints, ValidationError
 
-from . import drafts, generator, index as recipe_index, manual, settings, translations, vault
+from . import accounts, drafts, generator, index as recipe_index, manual, settings, translations, vault
 from .config import CFG
 from .llm import LLMError
 from .pipeline import ConversionRejected, build_recipe
@@ -47,6 +50,36 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Recipe Hub", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+_OPEN = {("GET", "/"), ("HEAD", "/"), ("GET", "/manifest.webmanifest"),
+         ("GET", "/api/health"), ("POST", "/api/auth/signup"),
+         ("POST", "/api/auth/login"), ("POST", "/api/auth/logout")}
+
+
+@app.middleware("http")
+async def auth_gate(request: Request, call_next):
+    method, path = request.method, request.url.path
+    if method == "POST":
+        site = request.headers.get("sec-fetch-site")
+        if site is not None and site not in ("same-origin", "none"):
+            return JSONResponse({"detail": "Forbidden."}, status_code=403)
+    is_static = path.startswith("/static/") and method in ("GET", "HEAD")
+    if is_static or (method, path) in _OPEN:
+        response = await call_next(request)
+        if is_static:
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+    token = request.cookies.get("rh_session")
+    if not token:
+        return JSONResponse({"detail": "Login required."}, status_code=401)
+    try:
+        found = await run_in_threadpool(accounts.session_user, token)
+    except accounts.AccountsUnavailable:
+        return JSONResponse({"detail": "Account store unavailable."}, status_code=500)
+    if found is None:
+        return JSONResponse({"detail": "Login required."}, status_code=401)
+    request.state.user = (found[0], found[1])
+    return await call_next(request)
 
 
 @app.get("/")
@@ -326,6 +359,203 @@ async def post_settings(request: Request):
     except OSError as error:
         raise HTTPException(500, f"Could not save the settings: {error}")
     return _settings_view()
+
+
+COOKIE = "rh_session"
+_DETAIL_SIGNUP = "Username must be 3-32 letters, digits, . _ -; password 8-128 characters."
+_DETAIL_LOGIN = "Wrong username or password."
+
+
+def _is_https(request: Request) -> bool:
+    forwarded = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    return forwarded == "https" or request.url.scheme == "https"
+
+
+def _set_session_cookie(response, token: str, request: Request) -> None:
+    response.set_cookie(COOKIE, token, httponly=True, samesite="lax", secure=_is_https(request),
+                        max_age=accounts.SESSION_SECONDS, path="/")
+
+
+def _unavailable() -> JSONResponse:
+    return JSONResponse({"detail": "Account store unavailable."}, status_code=500)
+
+
+async def _credentials(request: Request) -> tuple[object, object]:
+    try:
+        raw = json.loads(await request.body(), parse_constant=_reject_constant)
+    except (ValueError, RecursionError):
+        return None, None
+    if not isinstance(raw, dict):
+        return None, None
+    return raw.get("username"), raw.get("password")
+
+
+async def _start_session(request: Request, user_id: int, username: str, token: str | None = None) -> JSONResponse:
+    if token is None:
+        token = await run_in_threadpool(accounts.create_session, user_id)
+    response = JSONResponse({"username": username})
+    _set_session_cookie(response, token, request)
+    return response
+
+
+@app.post("/api/auth/signup")
+async def auth_signup(request: Request):
+    username, password = await _credentials(request)
+    if not accounts.valid_credentials(username, password):
+        return JSONResponse({"detail": _DETAIL_SIGNUP}, status_code=422)
+    try:
+        user_id, token = await run_in_threadpool(accounts.create_user_with_session, username, password)
+        return await _start_session(request, user_id, username, token)
+    except accounts.UsernameTaken:
+        return JSONResponse({"detail": "Username is taken."}, status_code=409)
+    except accounts.AccountsUnavailable:
+        return _unavailable()
+
+
+@app.post("/api/auth/login")
+async def auth_login(request: Request):
+    username, password = await _credentials(request)
+    try:
+        found = await run_in_threadpool(accounts.verify_login, username, password)
+        if found is None:
+            return JSONResponse({"detail": _DETAIL_LOGIN}, status_code=401)
+        return await _start_session(request, found[0], found[1])
+    except accounts.AccountsUnavailable:
+        return _unavailable()
+
+
+@app.post("/api/auth/logout")
+async def auth_logout(request: Request):
+    try:
+        await run_in_threadpool(accounts.delete_session, request.cookies.get(COOKIE))
+    except accounts.AccountsUnavailable:
+        return _unavailable()
+    response = JSONResponse({"ok": True})
+    response.delete_cookie(COOKIE, path="/")
+    return response
+
+
+@app.get("/api/auth/me")
+async def auth_me(request: Request):
+    try:
+        found = await run_in_threadpool(accounts.session_user, request.cookies.get(COOKIE))
+    except accounts.AccountsUnavailable:
+        return _unavailable()
+    if found is None:
+        return JSONResponse({"detail": "Login required."}, status_code=401)
+    return {"username": found[1]}
+
+
+PIZZA_DOUGH_PATH = "Pizza/Dough/Pizza Dough Recipe"
+_BAD_FAVORITE = {"detail": "Bad favorite."}
+
+
+async def _json_object(request: Request) -> dict:
+    try:
+        raw = json.loads(await request.body(), parse_constant=_reject_constant)
+    except (ValueError, RecursionError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+async def _favorites_reply(user_id: int) -> JSONResponse:
+    return JSONResponse({"paths": await run_in_threadpool(accounts.list_favorites, user_id)})
+
+
+@app.get("/api/favorites")
+async def get_favorites(request: Request):
+    try:
+        return await _favorites_reply(request.state.user[0])
+    except accounts.AccountsUnavailable:
+        return _unavailable()
+
+
+@app.post("/api/favorites")
+async def post_favorite(request: Request):
+    body = await _json_object(request)
+    path, favorite = body.get("path"), body.get("favorite")
+    if not isinstance(path, str) or not isinstance(favorite, bool):
+        return JSONResponse(_BAD_FAVORITE, status_code=422)
+    try:
+        if not _canonical_fav(path):
+            raise ValueError("not canonical")
+        vault.resolve(path)
+    except (ValueError, OSError, RuntimeError):
+        return JSONResponse(_BAD_FAVORITE, status_code=422)
+    try:
+        await run_in_threadpool(accounts.set_favorite, request.state.user[0], path, favorite)
+        return await _favorites_reply(request.state.user[0])
+    except accounts.AccountsUnavailable:
+        return _unavailable()
+
+
+class _VaultUnreadable(Exception):
+    """A note could not be checked because of an access or I/O error."""
+
+
+def _canonical_fav(path: str) -> bool:
+    return bool(path) and path != "." and not path.startswith("/") and posixpath.normpath(path) == path
+
+
+def _importable(paths: list) -> list[str]:
+    out: list[str] = []
+    for p in paths:
+        if not isinstance(p, str):
+            continue
+        if p in ("/pizza/dough", "pizza/dough"):
+            p = PIZZA_DOUGH_PATH
+        if not _canonical_fav(p):
+            continue
+        try:
+            target = vault.resolve(p)
+        except ValueError:
+            continue
+        except (OSError, RuntimeError) as e:
+            if isinstance(e, OSError) and e.errno not in _MISSING_ERRNOS and not isinstance(e, FileNotFoundError):
+                raise _VaultUnreadable(str(e)) from e
+            continue
+        try:
+            ok = stat.S_ISREG(os.stat(target).st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as e:
+            if e.errno in _MISSING_ERRNOS:
+                continue
+            raise _VaultUnreadable(str(e)) from e
+        if ok and p not in out:
+            out.append(p)
+    return out
+
+
+_MISSING_ERRNOS = {errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENAMETOOLONG}
+
+
+@app.post("/api/favorites/import")
+async def import_favorites(request: Request):
+    body = await _json_object(request)
+    paths = body.get("paths")
+    if not isinstance(paths, list):
+        return JSONResponse(_BAD_FAVORITE, status_code=422)
+    try:
+        if not CFG.recipes_dir.is_dir():
+            raise OSError("missing")
+        os.listdir(CFG.recipes_dir)
+    except OSError:
+        return JSONResponse({"detail": "Recipes folder unavailable."}, status_code=503)
+    try:
+        keep = await run_in_threadpool(_importable, paths)
+    except _VaultUnreadable:
+        return JSONResponse({"detail": "Recipes folder unavailable."}, status_code=503)
+    try:
+        await run_in_threadpool(accounts.import_favorites, request.state.user[0], keep)
+        return await _favorites_reply(request.state.user[0])
+    except accounts.AccountsUnavailable:
+        return _unavailable()
+
+
+@app.get("/api/health")
+def health():
+    return {"status": "ok"}
 
 
 @app.post("/api/scan")
