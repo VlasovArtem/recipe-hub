@@ -113,7 +113,7 @@ def test_static_and_manifest_open():
     client = _client()
     assert client.get("/").status_code == 200
     html = client.get("/").text
-    assert "/static/app.js?v=2" in html and "/static/style.css?v=2" in html
+    assert "/static/app.js?v=3" in html and "/static/style.css?v=3" in html
     for path in ("/static/app.js", "/static/style.css"):
         res = client.get(path)
         assert res.status_code == 200, path
@@ -167,7 +167,8 @@ def test_i18n_keys_in_both_languages():
     en, ru = _keys(js, "en", "  ru: {"), _keys(js, "ru", None)
     assert en == ru
     need = {"login_title", "signup", "login", "logout", "username", "password",
-            "err_401", "err_409", "err_422", "err_generic"}
+            "err_401", "err_409", "err_422", "err_generic",
+            "fav_failed", "favorites_import_failed"}
     assert need <= en
 
 

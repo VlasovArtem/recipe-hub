@@ -217,3 +217,15 @@ def delete_session(token: str | None) -> None:
         return
     with _db() as con:
         con.execute("DELETE FROM sessions WHERE token_hash = ?", (_token_hash(token),))
+
+
+def list_favorites(user_id: int) -> list[str]:
+    return []
+
+
+def set_favorite(user_id: int, path: str, on: bool) -> None:
+    return None
+
+
+def import_favorites(user_id: int, paths: list[str]) -> None:
+    return None
