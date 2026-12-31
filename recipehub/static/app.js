@@ -2044,8 +2044,12 @@ async function showGenerator() {
   const out = $('#out');
   const reviewNotice = $('#pantry-review');
   api('/api/ask').then(settings => {
-    if (!reviewNotice.isConnected || !settings.cloud_review.length) return;
-    reviewNotice.textContent = `Recipe review may send your request and draft to ${settings.cloud_review.join(', ')}.`;
+    if (!reviewNotice.isConnected) return;
+    const parts = [];
+    if (!settings.ideas_local) parts.push(`${settings.ideas} writes the dish drafts in the cloud and receives your pantry and wishes.`);
+    if (settings.cloud_review.length) parts.push(`Recipe review may send your request and draft to ${settings.cloud_review.join(', ')}.`);
+    if (!parts.length) return;
+    reviewNotice.textContent = parts.join(' ');
     reviewNotice.hidden = false;
   }).catch(() => { /* suggestion list is still available */ });
 
@@ -2182,12 +2186,14 @@ async function showAsk() {
     status.className = 'muted';
     status.innerHTML = '<span class="spin" aria-hidden="true"></span> ' + esc(text);
   };
-  let drafting = 'Ollama';
+  // Drafting text comes from the job (the backend it started with), not from the page-load settings.
+  const draftingText = job => !job?.drafting
+    ? 'Drafting. This can take a few minutes.'
+    : job.drafting_local
+      ? 'Drafting on this Mac. The local model can take a few minutes.'
+      : `Drafting with ${job.drafting}. This can take a few minutes.`;
   async function poll(id) {
     const stages = {
-      drafting: drafting === 'Ollama'
-        ? 'Drafting on this Mac. The local model can take a few minutes.'
-        : `Drafting with ${drafting}. This can take a few minutes.`,
       nutrition: 'Looking up ingredient nutrition…',
     };
     message.disabled = button.disabled = true;
@@ -2216,7 +2222,7 @@ async function showAsk() {
         fail(job.error);
         return;
       }
-      if (job) progress(job.stage === 'reviewing' ? `Reviewing the draft with ${job.reviewer}…` : stages[job.stage]);
+      if (job) progress(job.stage === 'reviewing' ? `Reviewing the draft with ${job.reviewer}…` : job.stage === 'drafting' ? draftingText(job) : stages[job.stage]);
       await new Promise(resolve => setTimeout(resolve, 2000));
     }
   }
@@ -2238,14 +2244,15 @@ async function showAsk() {
   try {
     const settings = await api('/api/ask');
     if (!form.isConnected) return;
-    drafting = settings.drafting || drafting;
-    review.textContent = settings.cloud_review.length
-      ? `Review may send your request and draft to ${settings.cloud_review.join(', ')} in that order.`
+    const where = settings.drafting_local
+      ? `${settings.drafting} generates the recipe on this Mac.`
+      : `${settings.drafting} generates the recipe in the cloud and receives your request.`;
+    const cloud = settings.cloud_review.length
+      ? ` Review may send your request and draft to ${settings.cloud_review.join(', ')} in that order.`
       : settings.review
-        ? (settings.reviewers.length ? `Reviewed locally by ${settings.reviewers.join(', ')}.` : 'No reviewer is configured.')
-        : settings.drafting === 'Ollama'
-          ? 'Ollama generates the recipe on this Mac. Review is off.'
-          : `${settings.drafting} generates the recipe in the cloud. Review is off.`;
+        ? (settings.reviewers.length ? ` Reviewed locally by ${settings.reviewers.join(', ')}.` : ' No reviewer is configured.')
+        : ' Review is off.';
+    review.textContent = where + cloud;
     if (existing) await poll(existing);
     else button.disabled = false;
   } catch (error) {
@@ -2417,7 +2424,7 @@ async function showSettings() {
     + (e.check.length ? ` · ✓ ${esc(e.check.join(', '))}` : '');
   app.innerHTML = `
     <form class="card" id="settings-form">
-      ${data.source === 'env' ? `<p class="muted">${esc(t('set_env'))}</p>` : ''}
+      <p class="muted" id="set-env" ${data.source === 'env' ? '' : 'hidden'}>${esc(t('set_env'))}</p>
       <fieldset class="set-group"><legend>${esc(t('set_mode'))}</legend>
         ${modes.map(m => `<label class="set-opt"><input type="radio" name="mode" value="${m}" ${data.mode === m ? 'checked' : ''}> <span>${esc(t('set_' + m))}</span></label>`).join('')}
       </fieldset>
@@ -2433,25 +2440,40 @@ async function showSettings() {
       <p class="muted small" id="set-effective">${effective(data.effective)}</p>
     </form>`;
   const form = $('#settings-form');
-  const cloud = () => {
-    const mode = (form.querySelector('input[name="mode"]:checked') || {}).value;
-    $('#set-cloud').hidden = mode !== 'local_verify' && mode !== 'remote';
+  const status = $('#set-status');
+  const picked = () => (form.querySelector('input[name="mode"]:checked') || {}).value;
+  const cloud = mode => { $('#set-cloud').hidden = mode !== 'local_verify' && mode !== 'remote'; };
+  cloud(picked());
+  let saving = false;
+  form.onchange = () => {
+    cloud(picked());
+    if (!saving) status.textContent = '';  // an old "Saved" no longer describes the form
   };
-  cloud();
-  form.onchange = cloud;
   form.onsubmit = async e => {
     e.preventDefault();
-    const status = $('#set-status');
-    const mode = (form.querySelector('input[name="mode"]:checked') || {}).value;
+    if (saving) return;
+    const mode = picked();
     const provider = $('#set-provider').value;
     if (!mode || !provider) { status.textContent = t('set_pick'); return; }
+    saving = true;
+    status.textContent = '';
+    const controls = [...form.elements];
+    controls.forEach(c => { c.disabled = true; });  // one save at a time, no edits while it is pending
     try {
       const saved = await api('/api/settings', { mode, provider });
       if (!form.isConnected) return;
+      const radio = form.querySelector(`input[name="mode"][value="${saved.mode}"]`);
+      if (radio) radio.checked = true;
+      $('#set-provider').value = saved.provider;
+      cloud(saved.mode);
+      $('#set-env').hidden = saved.source === 'env';
       status.textContent = t('set_saved');
       $('#set-effective').innerHTML = effective(saved.effective);
     } catch (error) {
       if (form.isConnected) status.textContent = error.message;
+    } finally {
+      saving = false;
+      controls.forEach(c => { c.disabled = false; });
     }
   };
 }
@@ -2607,7 +2629,8 @@ async function showDraft(id) {
         if (job.stage === 'failed') throw new Error(job.error);
         if (job.stage === 'done') { draft = await api(url); break; }
         loading.textContent = job.stage === 'validating' ? 'Validating recipe…'
-          : job.reviewer ? `Reviewing with ${job.reviewer}…` : 'Drafting recipe…';
+          : job.reviewer ? `Reviewing with ${job.reviewer}…`
+          : job.drafting && !job.drafting_local ? `Drafting recipe with ${job.drafting}…` : 'Drafting recipe…';
         await new Promise(resolve => setTimeout(resolve, 2000));
       }
     }

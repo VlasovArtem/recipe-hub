@@ -39,7 +39,7 @@ The typed text is kept in the originals folder, the note is checked against the 
 
 Open **Ask for a recipe** from the recipe list. Try “A dairy-free chickpea and spinach dinner for four, ready in 30 minutes.” The page shows progress while the selected backend (Ollama unless you chose remote) drafts and a reviewer checks the recipe if enabled. Recipes written by **Ask for a recipe** and **Cook from my list** appear under **Drafts**.
 
-The message box uses the local model set in `MODEL`. Thinking and review both default to off. Enable review in `.env` and restart Recipe Hub with `hub restart` or the launchctl command below.
+Without saved settings (`.env` mode), the message box uses the local model set in `MODEL`. Thinking and review both default to off. Enable review in `.env` and restart Recipe Hub with `hub restart` or the launchctl command below.
 
 ```dotenv
 RECIPE_REVIEW=true
@@ -121,8 +121,9 @@ Open **Settings** in the home menu (`#/settings`) to pick a mode and a provider 
 
 Saved settings are stored in `STATE_DIR/settings.json` and override the backend lines of `.env`
 (`LLM_BACKEND`, `CONVERT_FALLBACK`, `TRANSLATE_BACKEND`, `RECIPE_REVIEW_BACKENDS`) until you delete that file.
-They apply to the next task without a restart. If the selected provider fails, the task fails with an error
-naming it; it never switches to another provider. The app has no login: anyone who can open the page can change
+They apply to the next task without a restart. If the selected provider fails on an answer the task needs,
+the task fails with an error naming it; it never switches to another provider. A failed optional check (the
+recipe review) leaves the draft usable and shows the error instead. The app has no login: anyone who can open the page can change
 the settings, so keep it on your tailnet.
 
 **Fastest: Claude Haiku through Claude Code.** If the `claude` CLI is installed and signed in, set

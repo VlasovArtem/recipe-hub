@@ -185,3 +185,22 @@ def test_status_reports_backend():
         assert ask["drafting"] == "Claude"
         assert _post(client, "local", "claude").status_code == 200
         assert client.get("/api/ask").json()["drafting"] == "Ollama"
+
+
+def test_settings_api_rejects_stale_cli_path():
+    with env(codex_bin=str(TMP / "removed-codex")) as client:
+        assert _post(client, "remote", "codex").status_code == 422
+        assert not _file().exists()
+        codex = {p["id"]: p["available"] for p in client.get("/api/settings").json()["providers"]}["codex"]
+        assert codex is False
+
+
+def test_settings_api_rejects_nonstandard_json_constants():
+    with env() as client:
+        assert _post(client, "remote", "claude").status_code == 200
+        before = _file().read_text()
+        response = client.post("/api/settings", content='{"mode":"local","provider":"claude","extra":NaN}',
+                               headers={"Content-Type": "application/json"})
+        assert response.status_code == 422
+        assert _file().read_text() == before
+
