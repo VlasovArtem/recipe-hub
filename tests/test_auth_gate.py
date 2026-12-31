@@ -134,6 +134,7 @@ def test_app_js_handles_401():
     assert "res.status === 401" in body and "/api/auth/" in body
     assert "showLogin()" in body
     assert "new Promise(() => {})" in body
+    assert "error.status = res.status;" in body
 
 
 def test_login_view_present():
@@ -174,3 +175,14 @@ def test_readme_no_login_removed():
     text = (ROOT / "README.md").read_text()
     assert "The app has no login" not in text
     assert "/api/health" in text and "users.db" in text
+
+
+def test_head_on_get_only_open_routes_is_401():
+    for path in ("/api/health", "/manifest.webmanifest"):
+        assert _client().head(path).status_code == 401, path
+
+
+def test_logout_waits_for_confirmation():
+    js = APP_JS.read_text()
+    assert "function doLogout(" in js and "logoutState" in js and "logout-retry" in js
+    assert "authBusy" in js

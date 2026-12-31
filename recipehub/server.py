@@ -48,8 +48,8 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Recipe Hub", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
-_OPEN = {("GET", "/"), ("HEAD", "/"), ("GET", "/manifest.webmanifest"), ("HEAD", "/manifest.webmanifest"),
-         ("GET", "/api/health"), ("HEAD", "/api/health"), ("POST", "/api/auth/signup"),
+_OPEN = {("GET", "/"), ("HEAD", "/"), ("GET", "/manifest.webmanifest"),
+         ("GET", "/api/health"), ("POST", "/api/auth/signup"),
          ("POST", "/api/auth/login"), ("POST", "/api/auth/logout")}
 
 

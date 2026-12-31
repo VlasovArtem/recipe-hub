@@ -107,6 +107,9 @@ const I18N = {
     err_409: 'This username is taken.',
     err_422: 'Username: 3-32 letters, digits, . _ -; password: 8-128 characters.',
     err_generic: 'Something went wrong. Try again.',
+    logging_out: 'Logging out…',
+    logout_failed: 'Could not log out. Check your connection and retry.',
+    retry: 'Retry',
     convert_notes: 'Convert new notes now',
     background_job: 'Background job',
     screen_on: 'Screen on',
@@ -211,6 +214,9 @@ const I18N = {
     err_409: 'Это имя уже занято.',
     err_422: 'Имя: 3-32 символа (буквы, цифры, . _ -); пароль: 8-128 символов.',
     err_generic: 'Что-то пошло не так. Попробуйте ещё раз.',
+    logging_out: 'Выход…',
+    logout_failed: 'Не удалось выйти. Проверьте соединение и повторите.',
+    retry: 'Повторить',
     convert_notes: 'Конвертировать заметки',
     background_job: 'Фоновая задача',
     screen_on: 'Экран вкл',
@@ -278,7 +284,7 @@ async function api(path, body) {
       try { msg = (await res.json()).detail || msg; } catch { /* not json */ }
       if (ep !== session.epoch) return new Promise(() => {});
       const error = new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
-      errores.status = res.status;
+      error.status = res.status;
       throw error;
     }
     const data = await res.json();
@@ -732,7 +738,9 @@ function sourceHtml(r) {
 const GROUP_PRESETS = ['Breakfast', 'Mains', 'Soups', 'Salads', 'Sides', 'Desserts', 'Baking', 'Bread', 'Pizza', 'Snacks', 'Drinks'];
 let knownGroups = [];
 
+let groupSheetClose = null;
 function openGroupSheet(r, onSaved) {
+  if (groupSheetClose) groupSheetClose();
   const existing = [...new Set([...knownGroups, ...GROUP_PRESETS])];
   const bg = document.createElement('div');
   bg.className = 'sheet-bg';
@@ -747,7 +755,8 @@ function openGroupSheet(r, onSaved) {
       </div>
     </form>
   </div>`;
-  const close = () => { document.removeEventListener('keydown', onKey); bg.remove(); };
+  const close = () => { document.removeEventListener('keydown', onKey); bg.remove(); if (groupSheetClose === close) groupSheetClose = null; };
+  groupSheetClose = close;
   const onKey = e => { if (e.key === 'Escape') close(); };
   document.addEventListener('keydown', onKey);
   bg.addEventListener('click', e => { if (e.target === bg || e.target.closest('[data-gclose]')) close(); });
@@ -1999,11 +2008,7 @@ async function showList(section = '') {
     document.addEventListener('click', closeMenu);
   }
   const logoutBtn = $('#logout');
-  if (logoutBtn) logoutBtn.onclick = () => {
-    endSession();
-    api('/api/auth/logout', {}).catch(() => {});
-    showLogin();
-  };
+  if (logoutBtn) logoutBtn.onclick = () => doLogout();
   const scanBtn = $('#scan');
   scanBtn.onclick = async () => {
     scanBtn.disabled = true;
@@ -2855,16 +2860,53 @@ function route() {
   else if (h.startsWith('#/draft/')) showDraft(decodeURIComponent(h.slice(8)));
   else showList();
 }
-function showLogin() {
-  const existing = $('#login-form');
-  if (existing && existing.dataset.lang === getLang()) return;
-  const keep = existing ? $('#lg-user', existing).value : '';
+let logoutState = null; // null | 'pending' | 'failed'
+let authBusy = false;
+
+function resetForLogin() {
   app.onclick = null;
   app.onchange = null;
   app.onsubmit = null;
   teardownCookMode();
   Timers.closeSheet();
+  if (groupSheetClose) groupSheetClose();
   Timers.setContext(false);
+}
+
+function doLogout() {
+  if (logoutState === 'pending') return;
+  endSession();
+  logoutState = 'pending';
+  renderLogout();
+  api('/api/auth/logout', {}).then(() => {
+    logoutState = null;
+    showLogin();
+  }).catch(() => {
+    logoutState = 'failed';
+    renderLogout();
+  });
+}
+
+function renderLogout() {
+  const existing = $('#logout-state');
+  if (existing && existing.dataset.lang === getLang() && existing.dataset.state === logoutState) return;
+  resetForLogin();
+  setBar(t('login_title'), false);
+  const failed = logoutState === 'failed';
+  app.innerHTML = `<div class="card login" id="logout-state" data-lang="${getLang()}" data-state="${logoutState}">
+    <p ${failed ? 'class="err" role="alert"' : ''}>${esc(t(failed ? 'logout_failed' : 'logging_out'))}</p>
+    ${failed ? `<div class="row"><button type="button" class="btn primary" id="logout-retry">${esc(t('retry'))}</button></div>` : ''}
+  </div>`;
+  const retry = $('#logout-retry');
+  if (retry) retry.onclick = () => { logoutState = null; doLogout(); };
+}
+
+function showLogin() {
+  if (logoutState) return renderLogout();
+  const existing = $('#login-form');
+  if (existing && existing.dataset.lang === getLang()) return;
+  const keep = existing ? $('#lg-user', existing).value : '';
+  resetForLogin();
   setBar(t('login_title'), false);
   app.innerHTML = `<form class="card login" id="login-form" data-lang="${getLang()}" novalidate>
     <label>${t('username')}<input id="lg-user" name="username" autocomplete="username" autocapitalize="none" spellcheck="false"></label>
@@ -2882,19 +2924,28 @@ function showLogin() {
     const b = e.target.closest('button[data-act]');
     if (b) act = b.dataset.act;
   };
+  const setBusy = busy => form.querySelectorAll('button').forEach(b => { b.disabled = busy; });
+  setBusy(authBusy);
   form.onsubmit = async e => {
     e.preventDefault();
     const action = act;
     act = 'login';
-    const err = $('#lg-err', form);
-    err.hidden = true;
+    if (authBusy) return;
+    authBusy = true;
+    setBusy(true);
+    $('#lg-err', form).hidden = true;
     try {
       const data = await api(action === 'signup' ? '/api/auth/signup' : '/api/auth/login', { username: $('#lg-user', form).value, password: $('#lg-pass', form).value });
+      authBusy = false;
       session.user = data.username;
       session.epoch++;
       route();
     } catch (ex) {
-      if (!form.isConnected) return;
+      authBusy = false;
+      const cur = $('#login-form');
+      if (!cur) return;
+      cur.querySelectorAll('button').forEach(b => { b.disabled = false; });
+      const err = $('#lg-err', cur);
       err.textContent = t({ 401: 'err_401', 409: 'err_409', 422: 'err_422' }[ex.status] || 'err_generic');
       err.hidden = false;
     }
