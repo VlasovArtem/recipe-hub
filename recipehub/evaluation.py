@@ -120,7 +120,7 @@ def main(argv: list[str]) -> int:
         print(f"Drafting {name} with {CFG.model}…", file=sys.stderr, flush=True)
         start = monotonic()
         try:
-            draft = draft_recipe(CASES[name].request, use_examples=args.examples, language="English", backend="ollama")
+            draft = draft_recipe(CASES[name].request, use_examples=args.examples, language="English", backend="ollama", model=CFG.model)
         except LLMError as error:
             result = {"case": name, "passed": False, "error": str(error)}
         else:

@@ -128,7 +128,8 @@ def estimate_nutrition(r: Recipe, route: Routing | None = None) -> dict[str, flo
         return {}
     prompt = f"Recipe: {r.title}\nIngredients:\n" + "\n".join(lines)
     route = route or settings.routing()
-    res = chat_json(NutriResult, NUTRI_SYSTEM, prompt, temperature=0, backend=route.nutrition)
+    res = chat_json(NutriResult, NUTRI_SYSTEM, prompt, temperature=0, backend=route.nutrition,
+                   model=route.model_for(route.nutrition))
     totals = {k: sum(max(getattr(it, k), 0) for it in res.items) for k in NUTRIENTS}
     per = {k: v / r.servings for k, v in totals.items()}
     return {k: (round(v) if k == "kcal" else round(v, 1)) for k, v in per.items()}
@@ -158,7 +159,8 @@ def convert_text(text: str, filename: str, route: Routing | None = None) -> Reci
         prompt = user
         for attempt in (1, 2):
             try:
-                ex = chat_json(Converted, EXTRACT_SYSTEM, prompt, temperature=0, backend=backend)
+                ex = chat_json(Converted, EXTRACT_SYSTEM, prompt, temperature=0, backend=backend,
+                               model=route.model_for(backend))
             except LLMError as e:
                 backend_error = e
                 issues = [Issue("LLM", "error", str(e))]

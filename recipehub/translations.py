@@ -428,11 +428,13 @@ def resolve_backend(backend: str | None, model: str | None, route: settings.Rout
     the backend `.env` names, so it only applies when that is the routed one."""
     route = route or settings.routing()
     effective = backend or route.translation
-    # In env mode (or with an explicit --model) nothing to check; in a saved mode TRANSLATE_MODEL only
-    # applies to the backend `.env` names, whether the backend was routed or passed explicitly.
-    if model is None and (route.source == "env" or CFG.translate_backend == effective):
-        model = CFG.translate_model or None
-    return effective, model
+    if model:
+        return effective, model
+    saved_ollama = any(name == "ollama" for name, _ in route.models)
+    if (effective == "ollama" and CFG.translate_model and not saved_ollama
+            and (route.source == "env" or CFG.translate_backend == "ollama")):
+        return effective, CFG.translate_model
+    return effective, route.model_for(effective)
 
 
 def translate_recipe(

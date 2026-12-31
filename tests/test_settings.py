@@ -441,7 +441,7 @@ def test_saved_model_reaches_each_cli():
         return Reply()
 
     defaults = {"claude": CFG.claude_model, "codex": CFG.codex_model, "agy": CFG.agy_model}
-    with sandbox(), patch.object(llm.subprocess, "run", side_effect=run), patch.object(llm.httpx, "post", post):
+    with isolated(), patch.object(llm.subprocess, "run", side_effect=run), patch.object(llm.httpx, "post", post):
         for backend in ("claude", "codex", "agy"):
             for model, expected in (("m-x", "m-x"), (None, defaults[backend])):
                 seen.clear()

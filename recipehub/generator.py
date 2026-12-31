@@ -131,7 +131,8 @@ def ideas(
         + (f"Wishes: {wishes}\n" if wishes else "")
         + "Give 3 ideas."
     )
-    return chat_json(Ideas, IDEAS_SYSTEM, user, temperature=0.7, backend=route.ideas).ideas[:4]
+    return chat_json(Ideas, IDEAS_SYSTEM, user, temperature=0.7, backend=route.ideas,
+                     model=route.model_for(route.ideas)).ideas[:4]
 
 
 def pantry_draft(
@@ -159,7 +160,8 @@ def pantry_draft(
         + (f"Wishes: {wishes}\n" if wishes else "") + ex_text
     )
     # Without saved settings a pantry draft runs on LLM_BACKEND as before; saved settings set both alike.
-    ex: Extracted = chat_json(Extracted, RECIPE_SYSTEM, user, temperature=0.3, backend=route.ideas)
+    ex: Extracted = chat_json(Extracted, RECIPE_SYSTEM, user, temperature=0.3, backend=route.ideas,
+                           model=route.model_for(route.ideas))
     ex.servings = servings
     # The reviewer only receives the request and draft, excluding the vault examples.
     return user.removesuffix(ex_text), ex
@@ -195,13 +197,6 @@ def reviewers() -> dict[str, str]:
     return available
 
 
-_REVIEWER_LABELS = {
-    "claude": lambda: f"Claude ({CFG.claude_model})",
-    "codex": lambda: f"Codex ({CFG.codex_model})",
-    "agy": lambda: f"Antigravity ({CFG.agy_model})",
-}
-
-
 def reviewers_for(route: Routing) -> dict[str, str]:
     """Who checks a recipe request under this route. A saved provider is listed even when its CLI is
     missing, so the check fails with an error naming it instead of silently skipping."""
@@ -209,7 +204,7 @@ def reviewers_for(route: Routing) -> dict[str, str]:
         return reviewers()
     if route.mode == "local":
         return {"ollama": f"Ollama ({CFG.recipe_review_model})"} if CFG.recipe_review_model else {}
-    return {route.provider: _REVIEWER_LABELS[route.provider]()}
+    return {route.provider: settings.name_label(route.provider, route.model_for(route.provider))}
 
 
 def _prepare_request_recipe(draft: Extracted, *, reviewed: bool) -> None:
@@ -243,8 +238,11 @@ def _prepare_request_recipe(draft: Extracted, *, reviewed: bool) -> None:
 
 
 def draft_recipe(message: str, *, use_examples: bool = True, language: str | None = None,
-                 backend: str | None = None, route: Routing | None = None) -> Extracted:
-    backend = backend or (route or settings.routing()).drafts
+                 backend: str | None = None, route: Routing | None = None,
+                 model: str | None = None) -> Extracted:
+    route = route or settings.routing()
+    backend = backend or route.drafts
+    model = model or route.model_for(backend)
     instruction = _request_lang_instruction(message, language)
     prompt = f"{instruction}\nRecipe request:\n{message}"
     system = DRAFT_SYSTEM
@@ -255,7 +253,8 @@ def draft_recipe(message: str, *, use_examples: bool = True, language: str | Non
         )
         prompt = f"Approved examples (JSON):\n{examples}\n\n{prompt}"
     return chat_json(Extracted, system, prompt, temperature=0.3, retries=0,
-                     backend=backend, think=CFG.recipe_think if backend == "ollama" else None)
+                     backend=backend, model=model,
+                     think=CFG.recipe_think if backend == "ollama" else None)
 
 
 def improvement_prompt(recipe: Recipe, message: str, *, language: str) -> str:
@@ -267,9 +266,10 @@ def improvement_prompt(recipe: Recipe, message: str, *, language: str) -> str:
 
 
 def draft_improvement(prompt: str, route: Routing | None = None) -> ImprovedRecipe:
-    backend = (route or settings.routing()).drafts
+    route = route or settings.routing()
+    backend = route.drafts
     return chat_json(ImprovedRecipe, f"{DRAFT_SYSTEM}\n{IMPROVEMENT_RULES}", prompt, temperature=0.3,
-                     retries=0, backend=backend, think=CFG.recipe_think if backend == "ollama" else None)
+                     retries=0, backend=backend, model=route.model_for(backend), think=CFG.recipe_think if backend == "ollama" else None)
 
 
 def review_draft(draft: Extracted, prompt: str, report_stage: Callable[[str, str | None], None],
@@ -290,7 +290,7 @@ def review_draft(draft: Extracted, prompt: str, report_stage: Callable[[str, str
     for backend, label in checkers.items():
         report_stage("reviewing", label)
         try:
-            options = {"model": CFG.recipe_review_model, "think": True} if backend == "ollama" else {}
+            options = {"model": CFG.recipe_review_model, "think": True} if backend == "ollama" else {"model": route.model_for(backend)}
             timeout = CFG.timeout if backend == "ollama" else CFG.recipe_review_timeout
             reviewed = chat_json(schema, system, review_prompt, temperature=0, retries=0,
                                  backend=backend, timeout=timeout, **options)
@@ -299,8 +299,11 @@ def review_draft(draft: Extracted, prompt: str, report_stage: Callable[[str, str
                 _prepare_request_recipe(corrected, reviewed=True)
             return corrected, label, reviewed.review_notes
         except LLMError as error:
-            message = str(error)
-            failures.append(message[:160] if message.startswith(settings.label(backend)) else f"{label}: {message[:160]}")
+            reason = str(error).strip()
+            prefix = settings.label(backend) + ":"
+            if reason.startswith(prefix):
+                reason = reason[len(prefix):].strip()
+            failures.append(f"{label}: {reason[:160]}")
     detail = " · ".join(failures) or "No configured reviewer is available."
     raise LLMError(f"Recipe review could not be completed. {detail}")
 
@@ -312,7 +315,7 @@ def request_prompt(message: str, *, language: str | None = None) -> str:
 def ask(message: str, report_stage: Callable[[str, str | None], None],
         route: Routing | None = None) -> tuple[Recipe, str | None]:
     route = route or settings.routing()
-    draft, reviewer, _ = review_draft(draft_recipe(message, backend=route.drafts), request_prompt(message),
+    draft, reviewer, _ = review_draft(draft_recipe(message, backend=route.drafts, route=route), request_prompt(message),
                                       report_stage, route)
     if reviewer is None or not draft.is_recipe:
         _prepare_request_recipe(draft, reviewed=False)

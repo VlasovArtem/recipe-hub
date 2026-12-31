@@ -1,6 +1,6 @@
 """Saved model settings (mode and provider) and the routing they decide.
 
-`STATE_DIR/settings.json` holds `{"mode", "provider"}`. Every model task asks `routing()` once when it
+`STATE_DIR/settings.json` holds `{"mode", "provider"}` and an optional `models` object per backend. Every model task asks `routing()` once when it
 starts and uses the result for all its calls. Without a valid file, `.env` decides as it always did.
 """
 from __future__ import annotations
@@ -8,8 +8,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
+import threading
 from dataclasses import dataclass
 
 from . import index
@@ -37,15 +39,25 @@ class Routing:
     models: tuple = ()
 
     def model_for(self, backend: str) -> str:
-        return ""  # stub: not implemented yet
+        """The saved model of this backend, else the `.env` one."""
+        for name, model in self.models:
+            if name == backend:
+                return model
+        return {"ollama": CFG.model, "claude": CFG.claude_model,
+                "codex": CFG.codex_model, "agy": CFG.agy_model}[backend]
+
+
+_MODEL_RE = re.compile(r"[A-Za-z0-9._:/-]+")
+_save_lock = threading.Lock()
 
 
 def valid_model(name) -> bool:
-    return False  # stub: not implemented yet
+    return (isinstance(name, str) and 1 <= len(name) <= 100 and not name.startswith("-")
+            and _MODEL_RE.fullmatch(name) is not None)
 
 
 def name_label(backend: str, model: str) -> str:
-    return ""  # stub: not implemented yet
+    return f"{label(backend)} ({model})"
 
 
 def _path():
@@ -64,29 +76,53 @@ def load() -> dict | None:
         return None
     if not isinstance(data, dict) or not _valid(data.get("mode"), data.get("provider")):
         return None
-    return {"mode": data["mode"], "provider": data["provider"]}
+    models = {}
+    raw = data.get("models")
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            if key in _BACKENDS and isinstance(value, str) and valid_model(value.strip()):
+                models[key] = value.strip()
+    return {"mode": data["mode"], "provider": data["provider"], "models": models}
 
 
 def save(mode: str, provider: str, models: dict | None = None) -> None:
     """Write the settings whole or not at all; OSError propagates with nothing changed."""
     if not _valid(mode, provider):
         raise ValueError("Unknown mode or provider.")
+    changes = {}
+    for key, value in (models or {}).items():
+        if key not in _BACKENDS or not isinstance(value, str):
+            raise ValueError("Unknown provider or model.")
+        value = value.strip()
+        if value and not valid_model(value):
+            raise ValueError("Invalid model name.")
+        changes[key] = value
     target = _path()
     directory = target.parent
     directory.mkdir(parents=True, exist_ok=True)
-    tmp = None
-    try:
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=directory, delete=False) as handle:
-            tmp = handle.name
-            json.dump({"mode": mode, "provider": provider}, handle)
-        os.replace(tmp, target)
-    except OSError:
-        if tmp:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-        raise
+    with _save_lock:
+        merged = dict((load() or {}).get("models", {}))
+        for key, value in changes.items():
+            if value:
+                merged[key] = value
+            else:
+                merged.pop(key, None)
+        body = {"mode": mode, "provider": provider}
+        if merged:
+            body["models"] = merged
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=directory, delete=False) as handle:
+                tmp = handle.name
+                json.dump(body, handle)
+            os.replace(tmp, target)
+        except OSError:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+            raise
     try:
         index.clear_failed_conversions()
     except Exception:  # noqa: BLE001 - the settings are saved; failed notes can be retried later
@@ -137,4 +173,5 @@ def routing() -> Routing:
         source="saved", mode=mode, provider=provider, drafts=work, ideas=work, conversion=(work,),
         nutrition=work, translation=work,
         check_enabled=True if mode in ("local_verify", "remote") else bool(CFG.recipe_review),
+        models=tuple(sorted(saved.get("models", {}).items())),
     )
